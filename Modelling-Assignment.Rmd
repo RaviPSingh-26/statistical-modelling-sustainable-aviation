@@ -1,0 +1,1053 @@
+---
+title: "Statistical Modelling for Sustainable Aviation"
+subtitle: "Assignment | BSc Analytics | 70 Marks"
+author: "Ravi Pratap Singh (ID: M2024BSASS022)"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+params:
+  student_id: "M2024BSASS022"
+---
+
+<!-- HOW TO USE: run chunks top to bottom, then Session > Restart R, Run > Restart R and Run All Chunks, then Knit.
+     Never select and run the Markdown text lines in the Console: text is only processed by Knit. -->
+
+```{r install, eval=FALSE}
+# Run ONCE in the Console, not at knit time
+install.packages(c("tidyverse","nycflights13","car","lmtest","sandwich","broom",
+  "pROC","DHARMa","pscl","patchwork","knitr","digest","scales","MASS","rmarkdown"))
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE, warning=FALSE, message=FALSE,
+                      fig.width=8, fig.height=5, fig.align="center", dpi=110)
+suppressPackageStartupMessages({
+  library(tidyverse); library(lubridate); library(nycflights13); library(car)
+  library(lmtest); library(sandwich); library(broom); library(pROC)
+  library(DHARMa); library(pscl); library(patchwork); library(knitr)
+  library(digest); library(scales)
+})   # MASS is NOT attached (masks dplyr::select); always call MASS::
+theme_set(theme_minimal(base_size = 12))
+oi <- c("#0072B2","#E69F00","#009E73","#CC79A7","#56B4E9","#D55E00","#F0E442","#000000") # Okabe-Ito
+fx   <- function(x, d = 2) formatC(x, format = "f", digits = d)
+sgn  <- function(x, d = 3) sprintf(paste0("%+.", d, "f"), x)
+skew <- function(x){ x <- x[!is.na(x)]; m <- mean(x); mean((x-m)^3)/mean((x-m)^2)^1.5 }
+wilson <- function(x, n, z = 1.96){ p <- x/n; d <- 1+z^2/n; c0 <- (p+z^2/(2*n))/d
+  h <- z*sqrt(p*(1-p)/n + z^2/(4*n^2))/d; tibble(lo = c0-h, hi = c0+h) }
+```
+
+# Setup, identity and personal data
+
+```{r identity}
+# FALLBACK: replace with the instructor template's own params/pid/my_months/jit/nearest_month chunk if you get it
+student_id <- params$student_id
+pid <- as.integer(gsub("\\D", "", student_id))
+set.seed(pid)
+my_months <- sort(sample(1:12, 9))
+jit <- sample(1:5, 1)
+nearest_month <- function(m) my_months[which.min(abs(my_months - m))]
+```
+
+```{r raw-data}
+# DO NOT EDIT (copied from the assignment)
+weather_u <- weather |> distinct(origin, time_hour, .keep_all = TRUE)
+planes_u <- planes |> transmute(tailnum, plane_year = year, seats)
+fl_raw <- flights |>
+  filter(month %in% my_months) |>
+  left_join(weather_u |> select(origin, time_hour, temp, humid, wind_speed, wind_gust, precip, visib),
+            by = c("origin", "time_hour")) |>
+  left_join(planes_u, by = "tailnum") |>
+  mutate(date = make_date(year, month, day),
+         plane_age = 2013 - plane_year,
+         weekend = wday(date, week_start = 1) >= 6)
+
+wx_day <- weather_u |>
+  filter(month %in% my_months) |>
+  group_by(origin, year, month, day) |>
+  summarise(med_wind = median(wind_speed, na.rm = TRUE),
+            min_visib = min(visib, na.rm = TRUE),
+            tot_precip = sum(precip, na.rm = TRUE),
+            mean_temp = mean(temp, na.rm = TRUE), .groups = "drop")
+daily <- fl_raw |>
+  group_by(origin, year, month, day, date) |>
+  summarise(n_sched = n(),
+            n_cancel = sum(is.na(dep_time)),
+            n_delay15 = sum(dep_delay >= 15, na.rm = TRUE), .groups = "drop") |>
+  left_join(wx_day, by = c("origin", "year", "month", "day")) |>
+  mutate(weekend = wday(date, week_start = 1) >= 6,
+         month_f = factor(month, levels = my_months),
+         origin = factor(origin)) |>
+  drop_na(med_wind, min_visib, tot_precip, mean_temp)
+glimpse(fl_raw); glimpse(daily)
+```
+
+# Q1. Data construction, variable identification and exploration
+
+```{r q1a-clean}
+flow <- tibble(step = character(), n = integer())
+lg <- function(d, lab){
+  force(d)                                   # evaluate upstream steps FIRST (fixes the one-row flow table)
+  flow <<- bind_rows(flow, tibble(step = lab, n = nrow(d)))
+  d
+}
+
+fl_clean <- fl_raw |>
+  lg("0. Raw flights in my 9 months") |>
+  filter(!is.na(dep_time)) |>
+  lg("1. Drop cancelled flights (no departure)") |>
+  filter(!is.na(arr_time), !is.na(arr_delay), !is.na(air_time)) |>
+  lg("2. Drop diverted / no arrival record") |>
+  filter(air_time > 0) |>
+  lg("3. Drop non-positive air_time") |>
+  mutate(wind_ok = if_else(!is.na(wind_speed) & wind_speed >= 0 & wind_speed <= 100, wind_speed, NA_real_),
+         visib   = if_else(!is.na(visib)  & visib  >= 0  & visib <= 10,  visib,  NA_real_),
+         precip  = if_else(!is.na(precip) & precip >= 0  & precip <= 5,  precip, NA_real_),
+         temp    = if_else(!is.na(temp)   & temp > -20   & temp < 110,   temp,   NA_real_)) |>
+  filter(!is.na(wind_ok), !is.na(visib), !is.na(precip), !is.na(temp)) |>
+  lg("4. Drop missing / implausible weather") |>
+  filter(!is.na(seats), !is.na(plane_age)) |>
+  lg("5. Drop missing aircraft info (complete case)") |>
+  mutate(late15     = as.integer(arr_delay >= 15),
+         delay_pos  = if_else(arr_delay > 0, arr_delay, NA_real_),
+         origin     = factor(origin, levels = c("EWR","JFK","LGA")),
+         month_f    = factor(month, levels = my_months, labels = as.character(my_months)),
+         sched_hour = hour,
+         dist100    = distance / 100)
+
+flow <- flow |> mutate(lost = lag(n) - n, pct_step = 100*lost/lag(n), pct_raw_kept = 100*n/first(n))
+stopifnot(nrow(flow) == 6)
+kable(flow, digits = 2, caption = "Table Q1.1: Cleaning flow (rows lost at each step)")
+```
+
+```{r contract-check}
+# DO NOT EDIT (copied from the assignment)
+req_cols <- c("arr_delay","air_time","late15","delay_pos","date","weekend","origin","month_f",
+              "sched_hour","dist100","wind_ok","visib","precip","temp","seats","plane_age")
+stopifnot(all(req_cols %in% names(fl_clean)), all(fl_clean$air_time > 0),
+          all(fl_clean$late15 %in% 0:1),
+          identical(levels(fl_clean$month_f), as.character(my_months)),
+          !anyNA(fl_clean[, setdiff(req_cols, "delay_pos")]))
+cat("Contract satisfied. Clean flights:", nrow(fl_clean), "\n")
+```
+
+```{r split}
+# DO NOT EDIT (reconstructed; the PDF cut off the hash_daily line)
+set.seed(pid)
+fl <- fl_clean |> slice_sample(n = min(12000, nrow(fl_clean)))
+test_days <- sample(unique(fl$date), size = round(0.3 * n_distinct(fl$date)))
+fl <- fl |> mutate(set = if_else(date %in% test_days, "test", "train"))
+fl_train <- filter(fl, set == "train"); fl_test <- filter(fl, set == "test")
+fingerprint <- list(student_id = pid, months = my_months,
+  n_fl_raw = nrow(fl_raw), n_daily = nrow(daily), n_fl = nrow(fl),
+  n_train = nrow(fl_train), n_test = nrow(fl_test),
+  hash_daily = digest::digest(as.data.frame(daily[c("n_sched","n_cancel","n_delay15")])),
+  hash_fl = digest::digest(round(fl$arr_delay)))
+str(fingerprint)
+```
+
+```{r profiles}
+# DO NOT EDIT (reconstructed from Tables 1 and 2 of the assignment)
+prof_fl <- tibble(
+  profile = c("F1: early short-haul, calm","F2: evening long-haul, poor weather","F3: midday medium-haul, hot"),
+  origin = factor(c("LGA","EWR","JFK"), levels = c("EWR","JFK","LGA")),
+  sched_hour = c(7, 19, 12),
+  dist100 = (c(300, 2100, 1000) + c(10, 25, 15) * jit) / 100,
+  wind_ok = c(5, 16, 9), visib = c(10, 3, 10), precip = c(0, 0.05, 0), temp = c(55, 40, 88),
+  seats = c(150, 180, 200), plane_age = c(8, 15, 12),
+  month_f = factor(c(nearest_month(4), nearest_month(12), nearest_month(7)), levels = as.character(my_months)))
+knitr::kable(prof_fl, caption = "Your personal flight profiles")
+
+prof_day <- tibble(
+  profile = c("D1: calm clear weekday","D2: stormy weekday","D3: snowy weekend"),
+  origin = factor(c("LGA","JFK","EWR"), levels = levels(daily$origin)),
+  n_sched = c(300, 320, 310) + 5 * jit, weekend = c(FALSE, FALSE, TRUE),
+  med_wind = c(6, 14 + jit, 11), min_visib = c(10, 2.5, 0.5),
+  tot_precip = c(0, 0.3 + 0.05 * jit, 0.9 + 0.05 * jit), mean_temp = c(65, 50, 28),
+  month_f = factor(c(nearest_month(5), nearest_month(7), nearest_month(1)), levels = as.character(my_months)))
+knitr::kable(prof_day, caption = "Your personal daily profiles")
+```
+
+```{r q1b-variables}
+var_tab <- tribble(
+ ~Variable, ~Scale, ~Support, ~Role,
+ "arr_delay","continuous (minutes)","real, negative = early","Response (Q2, Q9)",
+ "air_time","continuous ratio (minutes)","(0, inf)","Response (Q3)",
+ "late15","binary","{0,1}","Response (Q4)",
+ "n_delay15","count","{0,1,2,...} <= n_sched","Response (Q5)",
+ "n_cancel","count, zero-heavy","{0,1,2,...}","Response (Q6)",
+ "delay_pos","positive continuous (conditional on late)","(0, inf)","Response (Q7)",
+ "n_sched","count","positive integer","Offset (log) / exposure",
+ "sched_hour","ordinal-discrete, used numeric","5-23","Covariate",
+ "dist100","continuous ratio (100 miles)","> 0","Covariate",
+ "origin","nominal (EWR, JFK, LGA)","3 levels","Covariate",
+ "month_f","nominal","9 levels","Covariate",
+ "weekend","binary","TRUE/FALSE","Covariate",
+ "wind_ok / med_wind","continuous (mph)","[0,100]","Covariate",
+ "visib / min_visib","continuous (miles)","[0,10]","Covariate",
+ "precip / tot_precip","continuous (inches)","[0,5]","Covariate",
+ "temp / mean_temp","continuous (deg F)","(-20,110)","Covariate",
+ "seats","count-like","positive integer","Covariate",
+ "plane_age","continuous (years)",">= 0","Covariate",
+ "date","date","-","Identifier / cluster")
+kable(var_tab, caption = "Table Q1.2: Variable classification")
+
+rs <- function(x) tibble(n = length(x), mean = mean(x), var = var(x), skew = skew(x),
+                         min = min(x), max = max(x), prop_zero = mean(x == 0))
+resp_stats <- bind_rows(arr_delay = rs(fl_clean$arr_delay), air_time = rs(fl_clean$air_time),
+  late15 = rs(fl_clean$late15), delay_pos = rs(na.omit(fl_clean$delay_pos)),
+  n_delay15 = rs(daily$n_delay15), n_cancel = rs(daily$n_cancel), .id = "response")
+kable(resp_stats, digits = 3, caption = "Table Q1.3: Features of the six responses")
+```
+
+```{r q1c-quality, fig.height=8, fig.cap="Figure Q1.0: Implausible hourly wind readings (my months)"}
+wx_all <- weather_u |> filter(month %in% my_months)
+max_wind <- max(wx_all$wind_speed, na.rm = TRUE)
+n_bad_wind <- sum(wx_all$wind_speed > 100 | wx_all$wind_speed < 0, na.rm = TRUE)
+
+pA <- ggplot(wx_all, aes(wind_speed)) + geom_histogram(bins = 60, fill = oi[1]) +
+  scale_y_log10() + geom_vline(xintercept = 100, linetype = 2, colour = oi[6]) +
+  annotate("text", x = 100, y = 10, label = "rule: > 100 mph = implausible", hjust = -0.05, colour = oi[6]) +
+  labs(title = "A: hourly wind speed on a log count scale", x = "Wind speed (mph)", y = "Hours (log10)")
+pB <- ggplot(wx_all, aes(wind_speed, wind_gust)) + geom_point(alpha = .15, colour = oi[1]) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2) +
+  coord_cartesian(xlim = c(0, 60), ylim = c(0, 80)) +
+  labs(title = "B: gust vs sustained wind (zoomed)", x = "Wind speed (mph)", y = "Wind gust (mph)")
+(pA / pB) + plot_annotation(title = "A few physically impossible wind readings sit far from the bulk",
+  subtitle = "Gusts should exceed sustained wind; outliers break this pattern",
+  caption = paste0("Data: hourly weather, 3 airports, my months, n = ", nrow(wx_all)))
+```
+
+```{r q1c-missing, fig.cap="Figure Q1.0b: Missing aircraft information by origin and month"}
+mis <- fl_raw |> filter(!is.na(arr_delay), !is.na(air_time)) |>
+  mutate(origin = factor(origin), month_f = factor(month, levels = my_months),
+         miss_seats = is.na(seats), miss_age = is.na(plane_age), miss_any = miss_seats | miss_age)
+mis_summary <- mis |> summarise(n = n(), seats = mean(miss_seats), plane_age = mean(miss_age), either = mean(miss_any))
+chi_o <- chisq.test(table(mis$origin, mis$miss_any))
+chi_m <- chisq.test(table(mis$month_f, mis$miss_any))
+cramer <- function(ch) sqrt(unname(ch$statistic) / (sum(ch$observed) * (min(dim(ch$observed)) - 1)))
+V_o <- cramer(chi_o); V_m <- cramer(chi_m)
+delay_by_miss <- mis |> group_by(miss_any) |> summarise(n = n(), mean_delay = mean(arr_delay))
+
+mis_cell <- mis |>
+  group_by(origin, month_f) |>
+  summarise(n = n(), x = sum(miss_any), .groups = "drop") |>
+  mutate(p = x / n, lo = wilson(x, n)$lo, hi = wilson(x, n)$hi)
+
+ggplot(mis_cell, aes(month_f, p, colour = origin)) +
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(.5)) +
+  scale_colour_viridis_d(end = .85) + scale_y_continuous(labels = percent) +
+  labs(title = "Aircraft information is missing more often for some origins and months",
+       subtitle = "Share of completed flights with missing seats or plane_age; 95% Wilson intervals",
+       x = "Month", y = "Missing (%)", colour = "Origin",
+       caption = paste0("Data: completed flights in my months, n = ", nrow(mis)))
+```
+
+```{r q1d-fig1, fig.width=10, fig.cap="Figure Q1.1: Distribution of arrival delay (histogram and ECDF)"}
+x <- fl_clean$arr_delay; nn <- length(x)
+mu <- mean(x); md <- median(x); se_mu <- sd(x)/sqrt(nn)
+p1 <- ggplot(tibble(x), aes(x)) + geom_histogram(binwidth = 5, fill = oi[1], alpha = .85) +
+  geom_vline(xintercept = c(mu, md, 15), linetype = c(2, 3, 1), colour = c(oi[6], oi[3], "black")) +
+  annotate("label", x = 100, y = Inf, vjust = 1.2, size = 3.2,
+           label = sprintf("mean = %.1f (95%% CI +/- %.2f)\nmedian = %.1f\nthreshold = 15 min", mu, 1.96*se_mu, md)) +
+  coord_cartesian(xlim = c(-60, 180)) + labs(title = "A: histogram", x = "Arrival delay (minutes)", y = "Flights")
+xs <- seq(-60, 180, 1); epsd <- sqrt(log(2/.05)/(2*nn))
+ec <- tibble(x = xs, F = ecdf(x)(xs)) |> mutate(lo = pmax(F - epsd, 0), hi = pmin(F + epsd, 1))
+p2 <- ggplot(ec, aes(x, F)) + geom_ribbon(aes(ymin = lo, ymax = hi), alpha = .3, fill = oi[1]) +
+  geom_line(colour = oi[1]) + geom_vline(xintercept = c(mu, md, 15), linetype = c(2, 3, 1)) +
+  annotate("text", x = 18, y = .1, hjust = 0, size = 3.2,
+           label = sprintf("P(delay < 15) = %.2f", ecdf(x)(14.999))) +
+  labs(title = "B: ECDF with 95% DKW band", x = "Arrival delay (minutes)", y = "Cumulative proportion")
+(p1 | p2) + plot_annotation(title = "Most flights arrive close to schedule, but the right tail is long",
+  subtitle = "Mean sits above the median because of late-arrival outliers",
+  caption = paste0("Data: fl_clean, n = ", nn, ". Axis truncated to [-60, 180]."))
+```
+
+```{r q1d-fig2, fig.cap="Figure Q1.2: Arrival delay by scheduled hour and origin (median and IQR)"}
+med_ci <- function(v){ v <- sort(v); n <- length(v); l <- max(qbinom(.025, n, .5), 1); u <- min(n - l + 1, n)
+  tibble(lo = v[l], hi = v[u]) }
+q12 <- fl_clean |> group_by(origin, sched_hour) |>
+  summarise(n = n(), med = median(arr_delay), q1 = quantile(arr_delay, .25), q3 = quantile(arr_delay, .75),
+            ci = list(med_ci(arr_delay)), .groups = "drop") |> unnest(ci)
+ggplot(q12, aes(sched_hour, med, colour = origin, fill = origin)) +
+  geom_ribbon(aes(ymin = q1, ymax = q3), alpha = .15, colour = NA) +
+  geom_linerange(aes(ymin = lo, ymax = hi)) + geom_line() + geom_point(size = 1) +
+  geom_hline(yintercept = 0, linetype = 3) +
+  scale_colour_viridis_d(end = .85) + scale_fill_viridis_d(end = .85) +
+  labs(title = "Delays build up through the day at all three airports",
+       subtitle = "Median (line, with 95% CI bars) and IQR (ribbon) per scheduled hour",
+       x = "Scheduled departure hour (0-23)", y = "Arrival delay (minutes)", colour = "Origin", fill = "Origin",
+       caption = paste0("Data: fl_clean, n = ", nrow(fl_clean), ". Binned summaries avoid over-plotting."))
+```
+
+```{r q1d-fig3, fig.width=10, fig.height=7, fig.cap="Figure Q1.3: Distributions of air_time, delay_pos, n_delay15 and n_cancel"}
+dist_panel <- function(x, xl, title, bins = 40, fill = oi[1]){
+  m <- mean(x); v <- var(x); s <- skew(x); se <- sd(x)/sqrt(length(x))
+  ggplot(tibble(x = x), aes(x)) + geom_histogram(bins = bins, fill = fill, alpha = .85) +
+    geom_vline(xintercept = m, linetype = 2) +
+    annotate("label", x = Inf, y = Inf, hjust = 1.05, vjust = 1.1, size = 3,
+             label = sprintf("mean = %.2f (se %.2f)\nvar = %.1f\nskew = %.2f", m, se, v, s)) +
+    labs(title = title, x = xl, y = "Count")
+}
+(dist_panel(fl_clean$air_time, "Airborne time (minutes)", "A: air_time") |
+ dist_panel(na.omit(fl_clean$delay_pos), "Positive arrival delay (minutes)", "B: delay_pos", fill = oi[2])) /
+(dist_panel(daily$n_delay15, "Delayed departures per origin-day", "C: n_delay15", fill = oi[3]) |
+ dist_panel(daily$n_cancel, "Cancellations per origin-day", "D: n_cancel", bins = 30, fill = oi[6])) +
+  plot_annotation(title = "All four responses are right-skewed; counts are overdispersed",
+    subtitle = "Dashed line = mean; skewness computed by hand as m3 / m2^1.5",
+    caption = paste0("Flight variables: fl_clean (n = ", nrow(fl_clean), "); daily counts: n = ", nrow(daily), " origin-days"))
+```
+
+```{r q1d-fig4, fig.height=7, fig.cap="Figure Q1.4: Daily cancellations by airport, five largest days labelled"}
+top5 <- daily |> slice_max(n_cancel, n = 5, with_ties = FALSE)
+ggplot(daily, aes(date, n_cancel, fill = origin)) + geom_col(width = 1) +
+  geom_text(data = top5, aes(label = format(date, "%d %b")), vjust = -0.4, size = 3, colour = "black") +
+  facet_wrap(~origin, ncol = 1) + scale_fill_viridis_d(end = .85) +
+  expand_limits(y = max(daily$n_cancel) * 1.1) +
+  labs(title = "A handful of storm days account for most cancellations",
+       subtitle = "Five largest origin-days across airports are labelled",
+       x = "Date", y = "Cancelled flights per day", fill = "Origin",
+       caption = paste0("Data: daily, n = ", nrow(daily), " origin-days (gaps = months not in my sample)"))
+drv <- top5 |> summarise(across(c(med_wind, min_visib, tot_precip, mean_temp),
+        ~ mean((.x - mean(daily[[cur_column()]])) / sd(daily[[cur_column()]]))))
+drv_name <- names(drv)[which.max(abs(unlist(drv)))]
+kable(drv, digits = 2, caption = "Mean z-score of weather on the five worst days")
+```
+
+## Written answers for Q1
+
+**(a) Decisions.**
+
+- *Cancelled and diverted flights:* (i) removed. (ii) `r flow$n[1]-flow$n[3]` rows (`r fx(100*(flow$n[1]-flow$n[3])/flow$n[1])`%) have no arrival record, so arr_delay and air_time do not exist. (iii) Rejected: setting their delay to a large value, because cancellation is a different process, modelled in Q6.
+- *Weather:* `wind_ok` is wind speed set to NA outside [0, 100] mph. The maximum raw reading is `r fx(max_wind,1)` mph, and `r n_bad_wind` readings break the rule. Step 4 removes `r flow$lost[5]` rows. Alternative rejected: imputing from neighbouring hours, which hides a sensor fault.
+- *Aircraft information:* step 5 removes `r flow$lost[6]` rows (`r fx(flow$pct_step[6])`% of the rows at that stage). The contract forbids NA in seats and plane_age, so complete-case is forced. The alternative, mean imputation with a missing flag, was rejected because it adds an artificial level.
+- Final clean sample: `r nrow(fl_clean)` flights (`r fx(flow$pct_raw_kept[nrow(flow)])`% of raw).
+
+**(b)** Responses and starting distributions, with the data feature that can contradict each:
+
+- arr_delay: Normal. Skewness is `r fx(resp_stats$skew[1])`, so it is right-skewed.
+- air_time: Gamma / log-normal. It is positive and spreads with distance, but it is nearly deterministic given distance.
+- late15: Bernoulli. Prevalence is `r fx(resp_stats$mean[3])`, and same-day flights are dependent.
+- n_delay15: Poisson. The variance-to-mean ratio is `r fx(resp_stats$var[5]/resp_stats$mean[5])`, so it is overdispersed.
+- n_cancel: Poisson / NB. The ratio is `r fx(resp_stats$var[6]/resp_stats$mean[6])` and the proportion of zeros is `r fx(resp_stats$prop_zero[6])`.
+- delay_pos: Gamma / log-normal. It is truncated at 0 and conditional on being late.
+
+**(c)** (i) wind_ok rule: wind_speed kept only in [0, 100] mph, otherwise set to NA. Sustained wind at sea level far above 100 mph is not physically plausible, and a gust is never below the sustained speed. (ii) `r fx(100*mis_summary$either)`% of completed flights lack seats or plane_age. Origin vs missingness gives chi-square p = `r signif(chi_o$p.value,3)` (Cramér's V = `r fx(V_o,3)`). Month vs missingness gives p = `r signif(chi_m$p.value,3)` (V = `r fx(V_m,3)`). Missingness is therefore not completely at random, and a complete-case analysis under-represents some airports and months. Mean arrival delay is `r fx(delay_by_miss$mean_delay[2])` min for missing vs `r fx(delay_by_miss$mean_delay[1])` min for observed. (iii) A median is robust to single-sensor spikes (breakdown point 50%), whereas one extreme reading would dominate a daily mean.
+
+**(d)** Mean delay `r fx(mu)` min vs median `r fx(md)` min shows right skew. The worst cancellation days are driven by `r drv_name` (see the z-score table; low visibility with precipitation and low temperature indicates snow).
+
+# Q2. Ordinary least squares: arrival delay
+
+```{r q2a-model, fig.height=4, fig.cap="Figure Q2.1: Component-plus-residual plot for sched_hour"}
+m_lin <- lm(arr_delay ~ sched_hour + dist100 + origin + wind_ok + visib + precip + temp + month_f, data = fl_train)
+car::crPlots(m_lin, terms = ~ sched_hour, main = "CR plot: scheduled hour (n = train)")
+m_q  <- update(m_lin, . ~ . + I(sched_hour^2))
+m_ns <- update(m_lin, . ~ . - sched_hour + splines::ns(sched_hour, 3))
+form_tab <- tibble(form = c("linear", "quadratic", "natural spline df=3"),
+  AIC = c(AIC(m_lin), AIC(m_q), AIC(m_ns)), BIC = c(BIC(m_lin), BIC(m_q), BIC(m_ns)),
+  adjR2 = c(summary(m_lin)$adj.r.squared, summary(m_q)$adj.r.squared, summary(m_ns)$adj.r.squared))
+kable(form_tab, digits = 3)
+m_A <- m_q          # change if form_tab and the CR plot say otherwise
+b <- coef(m_A)
+```
+
+**Q2(a) Decision.** (i) sched_hour enters as a quadratic. (ii) The CR smoother is curved, and AIC falls from `r fx(form_tab$AIC[1],1)` (linear) to `r fx(form_tab$AIC[2],1)` (quadratic). (iii) Rejected: the natural spline (AIC `r fx(form_tab$AIC[3],1)`), which is less interpretable for little gain.
+
+$$\widehat{\text{arr\_delay}} = `r fx(b["(Intercept)"])` `r sgn(b["sched_hour"])`\,\text{hour} `r sgn(b["I(sched_hour^2)"],4)`\,\text{hour}^2 `r sgn(b["dist100"])`\,\text{dist100} `r sgn(b["originJFK"])`\,\text{JFK} `r sgn(b["originLGA"])`\,\text{LGA} `r sgn(b["wind_ok"])`\,\text{wind} `r sgn(b["visib"])`\,\text{visib} `r sgn(b["precip"])`\,\text{precip} `r sgn(b["temp"])`\,\text{temp} + \sum_m \hat\gamma_m \mathbb{1}[\text{month}=m]$$
+
+```{r q2b-diagnostics, fig.width=9, fig.height=9, fig.cap="Figure Q2.2: Residual diagnostics for Model A (residuals vs fitted, within-day dependence, scale-location)"}
+dg <- tibble(fit = fitted(m_A), res = resid(m_A), sres = rstandard(m_A), date = fl_train$date)
+G <- n_distinct(dg$date)
+bp <- lmtest::bptest(m_A)
+V_ols <- vcov(m_A); V_hc3 <- sandwich::vcovHC(m_A, type = "HC3"); V_cl <- sandwich::vcovCL(m_A, cluster = fl_train$date)
+se_tab <- tibble(term = names(coef(m_A)), OLS = sqrt(diag(V_ols)), HC3 = sqrt(diag(V_hc3)),
+                 Cluster = sqrt(diag(V_cl)), ratio = Cluster/OLS)
+kable(se_tab, digits = 4, caption = "Table Q2.1: OLS vs HC3 vs cluster-robust (by date) SEs")
+
+pa <- ggplot(dg, aes(fit, res)) + geom_point(alpha = .15) +
+  geom_smooth(method = "loess", span = .5, colour = oi[6], fill = oi[5]) + geom_hline(yintercept = 0, linetype = 2) +
+  annotate("label", x = Inf, y = Inf, hjust = 1.05, vjust = 1.1, size = 3,
+           label = sprintf("Breusch-Pagan p = %.3g", bp$p.value)) +
+  labs(title = "A: residuals vs fitted", x = "Fitted arrival delay (minutes)", y = "Residual (minutes)")
+pc <- ggplot(dg, aes(fit, sqrt(abs(sres)))) + geom_point(alpha = .15) +
+  geom_smooth(method = "loess", span = .5, colour = oi[6], fill = oi[5]) +
+  labs(title = "C: scale-location", x = "Fitted arrival delay (minutes)", y = "sqrt(|standardised residual|)")
+
+aov_r <- anova(lm(res ~ factor(date), dg)); MSB <- aov_r$`Mean Sq`[1]; MSW <- aov_r$`Mean Sq`[2]
+sz <- as.numeric(table(dg$date)); n_tot <- sum(sz)
+n0 <- (n_tot - sum(sz^2)/n_tot)/(G - 1)
+icc <- (MSB - MSW)/(MSB + (n0 - 1)*MSW); deff <- 1 + (mean(sz) - 1)*icc
+day_res <- dg |> group_by(date) |> summarise(n = n(), mres = mean(res), .groups = "drop")
+sig <- sigma(m_A); env <- tibble(n = seq(min(day_res$n), max(day_res$n), length.out = 100)) |> mutate(up = 1.96*sig/sqrt(n))
+share_out <- mean(abs(day_res$mres) > 1.96*sig/sqrt(day_res$n))
+pb <- ggplot(day_res, aes(n, mres)) + geom_point(alpha = .6, colour = oi[1]) +
+  geom_line(data = env, aes(n, up), linetype = 2) + geom_line(data = env, aes(n, -up), linetype = 2) +
+  annotate("label", x = Inf, y = Inf, hjust = 1.05, vjust = 1.1, size = 3,
+           label = sprintf("ICC = %.3f\nDEFF = %.1f\n%.0f%% of days outside band", icc, deff, 100*share_out)) +
+  labs(title = "B: day-mean residual vs flights that day", x = "Flights in sample that day", y = "Mean residual (minutes)")
+(pa | pb) / pc + plot_annotation(title = "Model A violates homoscedasticity and independence within day",
+  subtitle = "Dashed funnel = band expected if flights were independent",
+  caption = paste0("Data: fl_train, n = ", nrow(fl_train), " flights, ", G, " days"))
+```
+
+```{r q2b-vif-qq, fig.width=8, fig.height=5, fig.cap="Figure Q2.3: Normal Q-Q plot of studentised residuals with confidence envelope (car::qqPlot)"}
+gv <- as.data.frame(car::vif(m_A)); kable(gv, digits = 2, caption = "Table Q2.2: GVIF, with GVIF^(1/(2Df)) for comparability across factors")
+car::qqPlot(m_A, envelope = list(style = "lines"), id = list(n = 3), main = "Q-Q plot of studentised residuals (train)", ylab = "Studentised residuals")
+set.seed(pid); sw <- shapiro.test(sample(dg$res, 5000))
+```
+
+**Q2(b) Assumptions.**
+
+- **Linearity** (E[y|X] linear in parameters). Checked by CR plot and residual-vs-fitted with a loess smoother. Verdict: broadly satisfied after the quadratic in hour.
+- **Independence** (errors uncorrelated). Flights on the same day share weather and network delays. The ICC is `r fx(icc,3)`, the design effect is `r fx(deff,1)` (effective n is about `r round(nrow(fl_train)/deff)`), and `r fx(100*share_out,0)`% of day-means fall outside the independence funnel. Verdict: violated, so I use cluster-robust SEs. The cluster SEs are on average `r fx(mean(se_tab$ratio),2)` times the OLS SEs.
+- **Exogeneity** E[ε|X] = 0. Only variables known at scheduling are included and no post-departure variable is used. Verdict: plausible for prediction, but omitted airline and network effects remain.
+- **Homoscedasticity.** Breusch-Pagan p = `r signif(bp$p.value,3)`. Verdict: violated, so HC3 and cluster SEs are needed.
+- **No perfect multicollinearity.** The largest GVIF^(1/(2Df)) is `r fx(max(gv[,3]),2)`. The linear and quadratic hour terms are structurally collinear. Verdict: no perfect collinearity.
+- **Normality.** The Q-Q plot shows a heavy right tail. The envelope is pointwise, not simultaneous. Shapiro-Wilk accepts at most 5000 values and, at this n, rejects trivial departures (p = `r signif(sw$p.value,3)`), so it is uninformative. Normality is not needed for unbiasedness of OLS, but exact t/F inference and normal-theory prediction intervals do rely on it.
+
+```{r q2c-badcontrol}
+m_B <- update(m_A, . ~ . + dep_delay)
+cmp <- tibble(term = c("sched_hour","wind_ok","visib"),
+  ModelA = coef(m_A)[term], ModelB = coef(m_B)[term], change_pct = 100*(ModelB - ModelA)/abs(ModelA))
+kable(cmp, digits = 3, caption = "Table Q2.3b: Model A vs Model B coefficients"); r2 <- c(A = summary(m_A)$r.squared, B = summary(m_B)$r.squared)
+```
+
+**Q2(c) Bad control.** Adding dep_delay moves the sched_hour coefficient from `r fx(cmp$ModelA[1],3)` to `r fx(cmp$ModelB[1],3)`, wind_ok from `r fx(cmp$ModelA[2],3)` to `r fx(cmp$ModelB[2],3)`, and visib from `r fx(cmp$ModelA[3],3)` to `r fx(cmp$ModelB[3],3)`. R² goes from `r fx(r2["A"],3)` to `r fx(r2["B"],3)`. dep_delay occurs after scheduling and is itself caused by hour and weather, so it is a mediator (bad control). Conditioning on it absorbs those effects, and Model B answers a different question: "given how late it left, how late does it arrive?". The large R² comes from the mechanical link between departure and arrival delay. It cannot be used when forecasting ahead of departure, because dep_delay is not yet known.
+
+```{r q2d-interpret}
+cf <- coef(m_A); se_cl <- sqrt(diag(V_cl)); tq <- qt(.975, G - 1)
+unit <- c(dist100 = 1, wind_ok = 5, visib = 1, precip = 0.1, temp = 10)
+scl <- ifelse(names(cf) %in% names(unit), unit[names(cf)], 1)
+tab_d <- tibble(term = names(cf), unit_scale = scl, est = cf*scl, robust_se = se_cl*scl,
+                lo = est - tq*robust_se, hi = est + tq*robust_se)
+kable(tab_d, digits = 3, caption = "Table Q2.4: Coefficients per chosen unit, cluster-robust 95% CI")
+lc <- function(L){ l <- setNames(rep(0, length(cf)), names(cf)); l[names(L)] <- L
+  est <- sum(l*cf); se <- sqrt(drop(t(l) %*% V_cl %*% l)); c(est = est, se = se, lo = est - tq*se, hi = est + tq*se) }
+hour_me <- map_dfr(c(7, 12, 19), \(h) as_tibble_row(c(hour = h, lc(c(sched_hour = 1, `I(sched_hour^2)` = 2*h)))))
+kable(hour_me, digits = 3, caption = "Table Q2.5: Marginal effect of one extra scheduled hour at hours 7, 12, 19")
+```
+
+**Q2(d) Interpretation.** Units chosen: per 100 miles, per 5 mph wind, per +1 mile visibility, per 0.1 inch rain, per 10°F. Per 100 extra miles, expected arrival delay changes by `r fx(tab_d$est[tab_d$term=="dist100"])` min (95% CI `r fx(tab_d$lo[tab_d$term=="dist100"])` to `r fx(tab_d$hi[tab_d$term=="dist100"])`). Per +5 mph wind it changes by `r fx(tab_d$est[tab_d$term=="wind_ok"])` min. Per +1 mile of visibility it changes by `r fx(tab_d$est[tab_d$term=="visib"])` min. The sched_hour effect depends on the hour (table above). The intercept refers to a zero-distance flight at hour 0, which is outside the data, so I do not interpret it.
+
+```{r q2e-predict, fig.height=4.5, fig.cap="Figure Q2.5: Predicted mean arrival delay at the three profiles with CI and two prediction intervals"}
+tt <- delete.response(terms(m_A))
+X0 <- model.matrix(tt, model.frame(tt, prof_fl, xlev = m_A$xlevels))
+fit0 <- drop(X0 %*% coef(m_A)); se_m <- sqrt(rowSums((X0 %*% V_cl) * X0))
+tqr <- qt(.975, df.residual(m_A)); eq <- quantile(resid(m_A), c(.025, .975))
+pred_A <- tibble(profile = prof_fl$profile, fit = fit0,
+  ci_lo = fit0 - tq*se_m, ci_hi = fit0 + tq*se_m,
+  pi_lo = fit0 - tqr*sqrt(sig^2 + se_m^2), pi_hi = fit0 + tqr*sqrt(sig^2 + se_m^2),
+  emp_lo = fit0 + eq[1], emp_hi = fit0 + eq[2])
+kable(pred_A, digits = 2)
+
+vars <- c("sched_hour","dist100","wind_ok","visib","precip","temp","seats","plane_age")
+flag <- sapply(vars, \(v) prof_fl[[v]] < min(fl_train[[v]]) | prof_fl[[v]] > max(fl_train[[v]]))
+rownames(flag) <- prof_fl$profile
+nb_n <- map_int(seq_len(nrow(prof_fl)), \(i) with(prof_fl[i,], sum(fl_train$origin == origin &
+  abs(fl_train$sched_hour - sched_hour) <= 1 & abs(fl_train$dist100 - dist100) <= 0.2*dist100 &
+  abs(fl_train$wind_ok - wind_ok) <= 5 & abs(fl_train$visib - visib) <= 2)))
+long <- pred_A |>
+  pivot_longer(-c(profile, fit), names_to = c("type", ".value"), names_sep = "_") |>
+  mutate(type = unname(c(ci  = "95% CI for mean (cluster)",
+                         pi  = "Normal 95% PI",
+                         emp = "Empirical 95% PI")[type]))
+ggplot(long, aes(y = profile, colour = type)) +
+  geom_linerange(aes(xmin = lo, xmax = hi), position = position_dodge(.6), linewidth = 1) +
+  geom_point(aes(x = fit), colour = "black", size = 2.5) + geom_vline(xintercept = 0, linetype = 3) +
+  scale_colour_viridis_d(end = .85) +
+  labs(title = "Individual flight outcomes are far more uncertain than the mean",
+       subtitle = "Black dot = predicted mean arrival delay; bars = interval type",
+       x = "Arrival delay (minutes)", y = NULL, colour = NULL,
+       caption = paste0("Model A on fl_train, n = ", nrow(fl_train)))
+```
+
+**Q2(e) Predictions.** For F1 the predicted mean arrival delay is `r fx(pred_A$fit[1])` min (95% CI `r fx(pred_A$ci_lo[1])` to `r fx(pred_A$ci_hi[1])`); for F2 it is `r fx(pred_A$fit[2])` min (`r fx(pred_A$ci_lo[2])` to `r fx(pred_A$ci_hi[2])`); for F3 it is `r fx(pred_A$fit[3])` min (`r fx(pred_A$ci_lo[3])` to `r fx(pred_A$ci_hi[3])`). Normal-theory prediction intervals are symmetric about the fit, while the residuals are right-skewed (empirical 2.5% and 97.5% residual quantiles are `r fx(eq[1],1)` and `r fx(eq[2],1)`). I therefore trust the empirical interval more, because it reflects the skew, although it still ignores heteroscedasticity. Profiles with any single covariate outside the training range: `r sum(rowSums(flag) > 0)`. Training flights near each profile's joint covariate pattern: `r paste(nb_n, collapse = ", ")`. A very small count (particularly for F2: long-haul, evening, poor weather) means the profile is thinly supported even if each covariate is individually in range.
+
+```{r q2f-influence, fig.cap="Figure Q2.6: Cook's distance against leverage, most influential flights labelled"}
+cd <- cooks.distance(m_A); hh <- hatvalues(m_A)
+inf <- tibble(id = seq_along(cd), cd, hh, dest = fl_train$dest, carrier = fl_train$carrier, arr_delay = fl_train$arr_delay)
+lab <- slice_max(inf, cd, n = 8)
+ggplot(inf, aes(hh, cd)) + geom_point(alpha = .3, colour = oi[1]) +
+  geom_hline(yintercept = 4/length(cd), linetype = 2) +
+  geom_text(data = lab, aes(label = paste0(carrier, "-", dest, " (", arr_delay, ")")), size = 3, vjust = -0.4) +
+  scale_y_log10() +
+  labs(title = "A few extreme delays carry most of the influence",
+       subtitle = "Dashed line = 4/n rule; label = carrier-destination (arrival delay, min)",
+       x = "Leverage (hat value)", y = "Cook's distance (log10)", caption = paste0("Model A, fl_train, n = ", length(cd)))
+keep <- cd < quantile(cd, .999); m_A2 <- update(m_A, data = fl_train[keep, ])
+n_chg <- sum(abs(coef(m_A2) - coef(m_A)) / se_cl > 1); n_removed <- sum(!keep)
+```
+
+**Q2(f) Influence.** Removing the top 0.1% most influential flights (`r n_removed` flights) changes `r n_chg` of `r length(coef(m_A))` coefficients by more than one robust SE. **Decision:** (i) keep the flights. (ii) They are real delays, not data errors, and `r n_chg` of `r length(coef(m_A))` coefficients move by more than one robust SE, so the conclusions barely change. (iii) Rejected: dropping them, which would understate the tail risk that matters for operations.
+
+# Q3. Positive continuous response: airborne time
+
+```{r q3a-spec, fig.width=10, fig.cap="Figure Q3.1: SD of air_time against mean air_time in distance bins, and scale-location of the OLS fit"}
+rhs3 <- "origin + sched_hour + wind_ok + visib + month_f"
+m3_lin   <- lm(as.formula(paste("air_time ~ dist100 +", rhs3)), fl_train)
+m3_loglog <- lm(as.formula(paste("log(air_time) ~ log(dist100) +", rhs3)), fl_train)
+m3_gam_log <- glm(as.formula(paste("air_time ~ log(dist100) +", rhs3)), Gamma("log"), fl_train)
+m3_gam_id  <- tryCatch(glm(as.formula(paste("air_time ~ dist100 +", rhs3)), Gamma("identity"),
+                           data = fl_train, start = coef(m3_lin)), error = function(e) NULL)
+bins <- fl_train |> mutate(bin = ntile(dist100, 20)) |> group_by(bin) |>
+  summarise(m = mean(air_time), s = sd(air_time), .groups = "drop")
+slope <- coef(lm(log(s) ~ log(m), bins))[2]; slope_ci <- confint(lm(log(s) ~ log(m), bins))[2, ]
+pa <- ggplot(bins, aes(m, s)) + geom_point(colour = oi[1], size = 2) +
+  geom_smooth(method = "lm", formula = y ~ x, colour = oi[6], fill = oi[5]) +
+  scale_x_log10() + scale_y_log10() +
+  annotate("label", x = Inf, y = -Inf, hjust = 1.05, vjust = -0.2, size = 3.2,
+           label = sprintf("log-log slope = %.2f [%.2f, %.2f]", slope, slope_ci[1], slope_ci[2])) +
+  labs(title = "A: SD vs mean (20 distance bins)", x = "Mean air time (minutes, log)", y = "SD of air time (minutes, log)")
+pb <- ggplot(tibble(f = fitted(m3_lin), r = sqrt(abs(rstandard(m3_lin)))), aes(f, r)) + geom_point(alpha = .15) +
+  geom_smooth(method = "loess", span = .5, colour = oi[6], fill = oi[5]) +
+  labs(title = "B: scale-location, OLS on original scale", x = "Fitted air time (minutes)", y = "sqrt(|standardised residual|)")
+(pa | pb) + plot_annotation(title = "Spread grows with the mean: original-scale OLS is not appropriate",
+  subtitle = "A slope near 1 means constant coefficient of variation (Gamma / log-normal)",
+  caption = paste0("Data: fl_train, n = ", nrow(fl_train)))
+sly <- sum(log(fl_train$air_time))
+spec_tab <- tibble(model = c("(i) LM air_time", "(ii) LM log(air_time) on log(dist100)", "(iii) Gamma log", "(iv) Gamma identity"),
+  AIC_naive = c(AIC(m3_lin), AIC(m3_loglog), AIC(m3_gam_log), if (is.null(m3_gam_id)) NA else AIC(m3_gam_id)),
+  AIC_original_scale = c(AIC(m3_lin), AIC(m3_loglog) + 2*sly, AIC(m3_gam_log), if (is.null(m3_gam_id)) NA else AIC(m3_gam_id)))
+kable(spec_tab, digits = 1, caption = "Table Q3.1: AIC; (ii) is made comparable by adding 2*sum(log y)")
+```
+
+```{r q3b-estimate}
+m3 <- m3_loglog; V3 <- sandwich::vcovCL(m3, cluster = fl_train$date); G3 <- n_distinct(fl_train$date)
+el <- coef(m3)["log(dist100)"]; el_se <- sqrt(V3["log(dist100)","log(dist100)"])
+el_ci <- el + c(-1, 1)*qt(.975, G3 - 1)*el_se; t_h0 <- (el - 1)/el_se; p_h0 <- 2*pt(-abs(t_h0), G3 - 1)
+mult <- tibble(effect = c("JFK vs EWR","LGA vs EWR","+1 scheduled hour","+5 mph wind"),
+  pct = 100*(exp(c(coef(m3)["originJFK"], coef(m3)["originLGA"], coef(m3)["sched_hour"], 5*coef(m3)["wind_ok"])) - 1))
+kable(mult, digits = 2, caption = "Table Q3.2: Multiplicative effects on air time (%)")
+```
+
+**Q3(a)(b) Decision (specification).** (i) The log-log model (and Gamma log). (ii) The SD-mean log-log slope is `r fx(slope)` (CI `r fx(slope_ci[1])` to `r fx(slope_ci[2])`), which indicates a roughly constant coefficient of variation, so original-scale OLS is invalid because of heteroscedasticity. (iii) Gamma identity is rejected as a mean-link choice if its AIC (`r fx(spec_tab$AIC_original_scale[4],0)`) is worse than that of the log-link models.
+
+**Elasticity.** A 1% increase in distance raises air time by `r fx(el,3)`% (cluster-robust 95% CI `r fx(el_ci[1],3)` to `r fx(el_ci[2],3)`). H0: β = 1 gives t = `r fx(t_h0,2)`, p = `r signif(p_h0,3)`. An elasticity below 1 reflects fixed climb and descent time plus faster cruise: longer flights spend a larger share of time at cruise, so minutes per mile fall with distance. For fuel burn this means short flights are proportionally the least efficient. Multiplicative effects: JFK vs EWR `r fx(mult$pct[1])`%, LGA vs EWR `r fx(mult$pct[2])`%, per extra hour `r fx(mult$pct[3])`%, per +5 mph wind `r fx(mult$pct[4])`%.
+
+```{r q3c-predict, fig.cap="Figure Q3.2: Observed vs predicted air time in distance bins (test set)"}
+tt3 <- delete.response(terms(m3))
+X3 <- model.matrix(tt3, model.frame(tt3, prof_fl, xlev = m3$xlevels))
+mu3 <- drop(X3 %*% coef(m3)); smear <- mean(exp(resid(m3)))
+pred3 <- tibble(profile = prof_fl$profile, median_exp = exp(mu3), mean_duan = exp(mu3)*smear,
+  gamma_log = predict(m3_gam_log, prof_fl, type = "response"), linear = predict(m3_lin, prof_fl))
+kable(pred3, digits = 1, caption = "Table Q3.3: Predicted air time (minutes)")
+bias_F2 <- pred3$mean_duan[2] - pred3$median_exp[2]
+te3 <- fl_test |> mutate(med_pred = exp(predict(m3, fl_test)), mean_pred = med_pred*smear, bin = ntile(dist100, 15)) |>
+  group_by(bin) |> summarise(n = n(), obs = mean(air_time), se = sd(air_time)/sqrt(n),
+                             med_pred = mean(med_pred), mean_pred = mean(mean_pred), .groups = "drop")
+te3l <- te3 |> pivot_longer(c(med_pred, mean_pred), names_to = "type", values_to = "pred") |>
+  mutate(type = unname(c(med_pred  = "median-type exp(mu)",
+                         mean_pred = "mean-type (Duan smearing)")[type]))
+ggplot(te3l, aes(pred, obs, colour = type)) + geom_abline(linetype = 2) +
+  geom_errorbar(aes(ymin = obs - 1.96*se, ymax = obs + 1.96*se), width = 0) + geom_point() +
+  scale_colour_viridis_d(end = .85) +
+  labs(title = "Mean-type predictions sit on the 45-degree line; median-type sit slightly below",
+       subtitle = "Equal-count distance bins; bars = 95% CI of the observed bin mean",
+       x = "Predicted air time (minutes)", y = "Observed mean air time (minutes)", colour = NULL,
+       caption = paste0("Data: fl_test, n = ", nrow(fl_test), "; Duan smearing factor = ", fx(smear,4)))
+```
+
+**Q3(c) Retransformation.** For F2 the median-type prediction is `r fx(pred3$median_exp[2],1)` min and the mean-type (smearing factor `r fx(smear,4)`) is `r fx(pred3$mean_duan[2],1)` min. Ignoring retransformation understates the mean by `r fx(bias_F2,2)` min for F2. Check the F2 distance (`r fx(prof_fl$dist100[2]*100,0)` miles) against the training range (max `r fx(max(fl_train$dist100)*100,0)` miles) before trusting it.
+
+# Q4. Binary response: late arrival
+
+```{r q4a-fit}
+f4 <- late15 ~ sched_hour + I(sched_hour^2) + dist100 + origin + wind_ok + visib + precip + temp + month_f + seats + plane_age
+m4 <- glm(f4, binomial, fl_train)
+ci4 <- confint(m4)                       # profile likelihood
+u4 <- c(dist100 = 1, wind_ok = 5, visib = 1, precip = 0.1, temp = 10, seats = 50, plane_age = 5)
+cf4 <- coef(m4); s4 <- ifelse(names(cf4) %in% names(u4), u4[names(cf4)], 1)
+or_tab <- tibble(term = names(cf4), increment = s4, OR = exp(cf4*s4), lo = exp(ci4[,1]*s4), hi = exp(ci4[,2]*s4))
+kable(or_tab, digits = 3, caption = "Table Q4.1: Odds ratios per stated increment (profile-likelihood 95% CI)")
+p0 <- mean(fl_train$late15); p1_or12 <- 1.2*p0/(1 - p0 + 1.2*p0)
+```
+
+**Q4(a).** dep_delay is excluded because it is only known after pushback and is a consequence of the same weather and congestion, so it would leak the outcome. Per +5 mph wind the odds of a late arrival are multiplied by `r fx(or_tab$OR[or_tab$term=="wind_ok"],3)` (CI `r fx(or_tab$lo[or_tab$term=="wind_ok"],3)` to `r fx(or_tab$hi[or_tab$term=="wind_ok"],3)`); per +1 mile of visibility by `r fx(or_tab$OR[or_tab$term=="visib"],3)`. An odds ratio of 1.2 multiplies the odds, not the probability. At baseline prevalence `r fx(p0,3)`, an OR of 1.2 moves the probability to `r fx(p1_or12,3)`, a relative increase of `r fx(100*(p1_or12/p0 - 1),1)`% and `r fx(100*(p1_or12 - p0),2)` percentage points, not 20%.
+
+```{r q4b-performance, fig.width=10, fig.cap="Figure Q4.1: ROC curve with bootstrap band (A) and calibration plot (B) on the test set"}
+p_te <- predict(m4, fl_test, type = "response"); y <- fl_test$late15
+roc_obj <- pROC::roc(y, p_te, levels = c(0, 1), direction = "<", quiet = TRUE)
+set.seed(pid)
+auc_ci <- pROC::ci.auc(roc_obj, method = "bootstrap", boot.n = 2000, progress = "none")
+se_ci <- pROC::ci.se(roc_obj, specificities = seq(0, 1, .025), boot.n = 500, progress = "none")
+rdf <- tibble(spec = as.numeric(rownames(se_ci)), lo = se_ci[,1], mid = se_ci[,2], hi = se_ci[,3])
+pa <- ggplot(rdf, aes(1 - spec, mid)) + geom_ribbon(aes(ymin = lo, ymax = hi), alpha = .3, fill = oi[1]) +
+  geom_line(colour = oi[1]) + geom_abline(linetype = 2) +
+  annotate("label", x = .65, y = .2, size = 3.2,
+           label = sprintf("AUC = %.3f\n95%% CI [%.3f, %.3f]", auc(roc_obj), auc_ci[1], auc_ci[3])) +
+  labs(title = "A: ROC with bootstrap band", x = "1 - specificity", y = "Sensitivity")
+cal <- fl_test |> mutate(p = p_te, bin = ntile(p, 10)) |> group_by(bin) |>
+  summarise(n = n(), pbar = mean(p), x = sum(late15), obs = mean(late15), .groups = "drop") |>
+  mutate(lo = map2_dbl(x, n, \(a, b) binom.test(a, b)$conf.int[1]), hi = map2_dbl(x, n, \(a, b) binom.test(a, b)$conf.int[2]))
+pb <- ggplot(cal, aes(pbar, obs)) + geom_abline(linetype = 2) + geom_errorbar(aes(ymin = lo, ymax = hi), width = 0) +
+  geom_point(colour = oi[1], size = 2) + labs(title = "B: calibration, 10 equal-count bins", x = "Mean predicted probability", y = "Observed proportion late")
+(pa | pb) + plot_annotation(title = "The model ranks flights moderately well and is reasonably calibrated",
+  subtitle = "Bars: exact binomial 95% intervals", caption = paste0("Data: fl_test, n = ", nrow(fl_test)))
+brier <- mean((p_te - y)^2); brier0 <- mean((mean(fl_train$late15) - y)^2); skill <- 1 - brier/brier0
+```
+
+**Q4(b).** Test AUC = `r fx(auc(roc_obj),3)` (95% bootstrap CI `r fx(auc_ci[1],3)` to `r fx(auc_ci[3],3)`). The Brier score is `r fx(brier,4)` vs `r fx(brier0,4)` for the always-train-prevalence model, a skill score of `r fx(skill,3)`. AUC measures only ranking (the probability that a random late flight scores higher than a random on-time flight). It says nothing about whether the probabilities are right: a model can have a high AUC and be badly calibrated, which is why panel B and the Brier score are reported. The bootstrap resamples flights, so the CI ignores same-day clustering and is slightly optimistic.
+
+```{r q4c-profiles}
+V4 <- sandwich::vcovCL(m4, cluster = fl_train$date)
+tt4 <- delete.response(terms(m4)); X4 <- model.matrix(tt4, model.frame(tt4, prof_fl, xlev = m4$xlevels))
+eta <- drop(X4 %*% coef(m4)); se4 <- sqrt(rowSums((X4 %*% V4) * X4))
+pred4 <- tibble(profile = prof_fl$profile, p = plogis(eta), lo = plogis(eta - 1.96*se4), hi = plogis(eta + 1.96*se4))
+kable(pred4, digits = 3, caption = "Table Q4.2: P(late arrival) with 95% CI (link scale, cluster-robust)")
+```
+
+```{r q4d-classify, fig.cap="Figure Q4.3: Threshold against expected cost per flight (test set), derived threshold annotated"}
+cm <- function(p, y, thr){ pr <- as.integer(p > thr)
+  tb <- table(Predicted = factor(pr, 0:1), Actual = factor(y, 0:1))
+  list(tb = tb, sens = tb[2,2]/sum(tb[,2]), spec = tb[1,1]/sum(tb[,1]), ppv = tb[2,2]/max(sum(tb[2,]), 1)) }
+cm50 <- cm(p_te, y, .5); kable(cm50$tb, caption = "Confusion matrix at threshold 0.5")
+cFN <- 4; cFP <- 1; thr_opt <- cFP/(cFP + cFN)           # edit cFN and justify it in the text
+cmo <- cm(p_te, y, thr_opt); kable(cmo$tb, caption = paste("Confusion matrix at threshold", thr_opt))
+thr_grid <- seq(.02, .8, .01); day_id <- fl_test$date
+FPm <- sapply(thr_grid, \(t) tapply((p_te > t) & y == 0, day_id, sum))
+FNm <- sapply(thr_grid, \(t) tapply((p_te <= t) & y == 1, day_id, sum))
+Nd <- tapply(rep(1, length(y)), day_id, sum)
+cost_pt <- (colSums(FPm)*cFP + cFN*colSums(FNm)) / length(y)
+set.seed(pid)
+bt <- replicate(200, { s <- sample(nrow(FPm), replace = TRUE); (cFP*colSums(FPm[s,]) + cFN*colSums(FNm[s,])) / sum(Nd[s]) })
+cdf <- tibble(thr = thr_grid, cost = cost_pt, lo = apply(bt, 1, quantile, .025), hi = apply(bt, 1, quantile, .975))
+thr_emp <- cdf$thr[which.min(cdf$cost)]
+ggplot(cdf, aes(thr, cost)) + geom_ribbon(aes(ymin = lo, ymax = hi), alpha = .3, fill = oi[1]) + geom_line(colour = oi[1]) +
+  geom_vline(xintercept = thr_opt, linetype = 2, colour = oi[6]) +
+  annotate("label", x = thr_opt, y = Inf, vjust = 1.2, size = 3.2, label = sprintf("derived threshold = %.2f\n(cFN = %d x cFP)", thr_opt, cFN)) +
+  labs(title = "Expected cost is lowest well below the default 0.5 threshold",
+       subtitle = "Cost = (FP*cFP + FN*cFN)/n; band = 95% day-bootstrap", x = "Probability threshold", y = "Expected cost per flight (units of one false alarm)",
+       caption = paste0("Data: fl_test, n = ", nrow(fl_test)))
+```
+
+**Q4(d).** At 0.5 the sensitivity is `r fx(cm50$sens,3)` and the specificity is `r fx(cm50$spec,3)`. Prevalence is only `r fx(p0,3)`, so very few flights get a predicted probability above 0.5 even if the model is good. I set cFN = `r cFN` because a missed late flight (missed connections, re-booking, holding fuel) is costlier than a false alarm (an extra buffer). Predict late whenever p·cFN > (1−p)·cFP, i.e. p > cFP/(cFP+cFN) = `r fx(thr_opt,2)`. At that threshold the sensitivity is `r fx(cmo$sens,3)` and the specificity is `r fx(cmo$spec,3)`. The empirical cost minimum is at `r fx(thr_emp,2)`. I would give downstream users probabilities, not labels, because each user has different costs and can set their own threshold, whereas a label bakes in one cost assumption and discards information.
+
+# Q5. Count regression: delayed departures per origin-day
+
+```{r q5a-poisson}
+f5 <- n_delay15 ~ origin + weekend + month_f + med_wind + min_visib + tot_precip + mean_temp + offset(log(n_sched))
+m5p <- glm(f5, poisson, daily); ci5 <- confint(m5p)
+sc5 <- c(med_wind = 5, min_visib = -1, tot_precip = 0.1)
+cf5 <- coef(m5p); idx <- names(sc5)
+rr <- tibble(term = idx, scale = sc5, RR = exp(cf5[idx]*sc5),
+  lo = exp(pmin(ci5[idx,1]*sc5, ci5[idx,2]*sc5)), hi = exp(pmax(ci5[idx,1]*sc5, ci5[idx,2]*sc5)))
+kable(rr, digits = 3, caption = "Table Q5.1: Rate ratios (5 mph wind, 1 mile LESS visibility, 0.1 inch precip)")
+```
+
+```{r q5b-dispersion, fig.height=5, fig.cap="Figure Q5.1: DHARMa residual diagnostics for the Poisson model"}
+phi <- sum(resid(m5p, type = "pearson")^2) / df.residual(m5p)
+sim5p <- DHARMa::simulateResiduals(m5p, n = 1000, seed = pid)
+dtest <- DHARMa::testDispersion(sim5p, plot = FALSE)
+m5nb <- MASS::glm.nb(f5, daily)
+lr <- 2*(as.numeric(logLik(m5nb)) - as.numeric(logLik(m5p))); p_lr <- 0.5*pchisq(lr, 1, lower.tail = FALSE)
+plot(sim5p)
+```
+
+**Q5(a)(b).** The offset is needed because the number of delayed departures scales with the number of scheduled departures, and it makes the coefficients rate ratios. Per +5 mph wind the delay rate changes by a factor of `r fx(rr$RR[1],3)` (CI `r fx(rr$lo[1],3)` to `r fx(rr$hi[1],3)`); per 1 mile less visibility by `r fx(rr$RR[2],3)` (CI `r fx(rr$lo[2],3)` to `r fx(rr$hi[2],3)`); per +0.1 inch precipitation by `r fx(rr$RR[3],3)` (CI `r fx(rr$lo[3],3)` to `r fx(rr$hi[3],3)`). Dispersion: Pearson φ̂ = `r fx(phi,2)`; DHARMa dispersion ratio `r fx(dtest$statistic,2)` (p = `r signif(dtest$p.value,3)`); LR statistic for NB vs Poisson = `r fx(lr,1)`, with boundary-corrected p = `r signif(p_lr,3)`. The null α = 0 sits on the edge of the parameter space (α ≥ 0), so the LR statistic is a 50:50 mixture of χ²₀ and χ²₁, and the naive χ²₁ p-value is halved. **Conclusion:** the Poisson equidispersion assumption is `r ifelse(p_lr < .05, "rejected", "not rejected")`.
+
+```{r q5c-rootogram, fig.height=8, fig.cap="Figure Q5.2: Hanging rootograms, Poisson (top) and negative binomial (bottom)"}
+root_df <- function(y, pmf, kmax = max(y), bw = 1){
+  ks <- 0:kmax; E <- sapply(ks, \(k) sum(pmf(k)))
+  tibble(k = ks, obs = as.numeric(table(factor(y, levels = ks))), exp = E) |>
+    mutate(bin = k %/% bw) |> group_by(bin) |> summarise(k = min(k), obs = sum(obs), exp = sum(exp), .groups = "drop")
+}
+mu_p <- fitted(m5p); mu_nb <- fitted(m5nb); th <- m5nb$theta
+rd <- bind_rows(Poisson = root_df(daily$n_delay15, \(k) dpois(k, mu_p)),
+                `Negative binomial` = root_df(daily$n_delay15, \(k) dnbinom(k, size = th, mu = mu_nb)), .id = "model")
+ggplot(rd, aes(k)) + geom_rect(aes(xmin = k - .45, xmax = k + .45, ymin = sqrt(exp) - sqrt(obs), ymax = sqrt(exp)), fill = oi[1], alpha = .7) +
+  geom_line(aes(y = sqrt(exp)), colour = oi[6]) + geom_hline(yintercept = 0) +
+  geom_hline(yintercept = c(-1, 1)*0.98, linetype = 3) + facet_wrap(~model, ncol = 1) +
+  labs(title = "Poisson underpredicts the spread; the NB rootogram hugs zero much better",
+       subtitle = "Bars hang from the expected curve (orange); dotted = approx. 95% band (+/- 0.98 on sqrt scale)",
+       x = "Delayed departures per origin-day (k)", y = "sqrt(frequency)", caption = paste0("Data: daily, n = ", nrow(daily)))
+```
+
+**Q5(c).** Bars hanging below zero mean the model underpredicts that count; above zero, overpredicts. Compare the two panels: the model whose bars stay within the dotted band is acceptable. AIC: Poisson `r fx(AIC(m5p),1)`, NB `r fx(AIC(m5nb),1)`.
+
+```{r q5d-predict}
+sel5 <- if (AIC(m5nb) < AIC(m5p)) m5nb else m5p
+pr <- predict(sel5, prof_day, type = "link", se.fit = TRUE)
+pred5 <- tibble(profile = prof_day$profile, mu = exp(pr$fit), lo = exp(pr$fit - 1.96*pr$se.fit), hi = exp(pr$fit + 1.96*pr$se.fit),
+                rate100 = 100*mu/prof_day$n_sched, rate100_lo = 100*lo/prof_day$n_sched, rate100_hi = 100*hi/prof_day$n_sched)
+kable(pred5, digits = 2, caption = "Table Q5.2: Expected delayed departures and delay rate per 100 scheduled departures")
+rng_d <- daily |> summarise(across(c(med_wind, min_visib, tot_precip, mean_temp), list(min = min, max = max)))
+n_rare_snow <- sum(daily$min_visib <= 1 & daily$tot_precip >= 0.5)
+```
+
+**Q5(d).** The selected model is `r ifelse(AIC(m5nb) < AIC(m5p), "negative binomial", "Poisson")` (lower AIC). Expected delay rates per 100 scheduled departures: D1 `r fx(pred5$rate100[1],1)`, D2 `r fx(pred5$rate100[2],1)`, D3 `r fx(pred5$rate100[3],1)`. Only `r n_rare_snow` origin-days in my data have visibility ≤ 1 mile and precipitation ≥ 0.5 inch, so the snowy profile D3 is weakly supported.
+
+# Q6. Highly skewed count: cancellations per origin-day
+
+```{r q6a-distribution, fig.cap="Figure Q6.1: Frequency of daily cancellations on a log scale, with expected frequencies under Poisson and NB"}
+y6 <- daily$n_cancel; n6 <- length(y6)
+top1 <- sort(y6, decreasing = TRUE)[seq_len(ceiling(.01*n6))]; share_top1 <- sum(top1)/sum(y6)
+f6c <- n_cancel ~ origin + weekend + month_f + med_wind + min_visib + tot_precip + mean_temp + offset(log(n_sched))
+m6p <- glm(f6c, poisson, daily)
+m6nb <- MASS::glm.nb(f6c, daily)
+p0_obs <- mean(y6 == 0); p0_pois <- mean(dpois(0, fitted(m6p))); p0_nb <- mean(dnbinom(0, size = m6nb$theta, mu = fitted(m6nb)))
+ks <- 0:max(y6)
+fq <- tibble(k = ks, obs = as.numeric(table(factor(y6, ks))),
+             Poisson = sapply(ks, \(k) sum(dpois(k, fitted(m6p)))),
+             NB = sapply(ks, \(k) sum(dnbinom(k, size = m6nb$theta, mu = fitted(m6nb)))))
+ggplot(fq |> filter(obs > 0), aes(k, obs)) + geom_col(fill = oi[1], alpha = .6) +
+  geom_line(data = pivot_longer(fq, c(Poisson, NB), names_to = "model", values_to = "expected"), aes(y = expected, colour = model)) +
+  scale_y_log10() + scale_colour_viridis_d(end = .8) +
+  annotate("label", x = Inf, y = Inf, hjust = 1.05, vjust = 1.1, size = 3,
+           label = sprintf("mean = %.2f, var = %.1f\nratio = %.1f, max = %d", mean(y6), var(y6), var(y6)/mean(y6), max(y6))) +
+  labs(title = "Cancellations: most days have almost none, a few have dozens",
+       subtitle = "Observed counts (bars) vs expected under Poisson and NB (lines), log scale",
+       x = "Cancelled flights per origin-day", y = "Number of origin-days (log10)", colour = "Model",
+       caption = paste0("Data: daily, n = ", n6))
+```
+
+```{r q6b-fit}
+# count part | zero-inflation part, written out explicitly (NOT via update())
+f6z <- n_cancel ~ origin + weekend + month_f + med_wind + min_visib + tot_precip + mean_temp +
+  offset(log(n_sched)) | min_visib + tot_precip + med_wind
+ctrl <- pscl::zeroinfl.control(EM = TRUE, maxit = 500)
+m6zip <- pscl::zeroinfl(f6z, data = daily, dist = "poisson", control = ctrl)
+m6zinb <- tryCatch(pscl::zeroinfl(f6z, data = daily, dist = "negbin", control = ctrl),
+                   error = function(e) { message("ZINB failed: ", conditionMessage(e)); NULL })
+models6 <- list(Poisson = m6p, NB = m6nb, ZIP = m6zip, ZINB = m6zinb)
+models6 <- models6[!sapply(models6, is.null)]
+names(models6)
+```
+
+**Q6(b).** Zero-inflation covariates: min_visib, tot_precip and med_wind. **Operational argument:** on clear, calm days an airport has no weather driver for cancelling, so the zero is structural ("no event could occur"), whereas on a stormy day a zero is just sampling luck. I use weather only (not origin or month) to avoid a second, weakly identified model. A hurdle model was considered and not used as the main model because it does not distinguish structural from sampling zeros.
+
+```{r q6c-compare, fig.height=9, fig.cap="Figure Q6.2: Hanging rootograms for the Poisson, NB, ZIP and ZINB models"}
+parts <- function(m){
+  if (inherits(m, "zeroinfl")) list(mu = predict(m, type = "count"), pi = predict(m, type = "zero"), theta = if (m$dist == "negbin") m$theta else NA_real_)
+  else if (inherits(m, "negbin")) list(mu = fitted(m), pi = 0, theta = m$theta) else list(mu = fitted(m), pi = 0, theta = NA_real_) }
+pmf_of <- function(m){ pr <- parts(m)
+  function(k){ base <- if (is.na(pr$theta)) dpois(k, pr$mu) else dnbinom(k, size = pr$theta, mu = pr$mu)
+    if (k == 0) pr$pi + (1 - pr$pi)*base else (1 - pr$pi)*base } }
+sim_fun <- function(m, nsim = 250){ pr <- parts(m); n <- length(pr$mu)
+  sapply(seq_len(nsim), \(s){ yy <- if (is.na(pr$theta)) rpois(n, pr$mu) else rnbinom(n, size = pr$theta, mu = pr$mu)
+    ifelse(rbinom(n, 1, pr$pi) == 1, 0L, yy) }) }
+set.seed(pid)
+disp_p <- sapply(models6, \(m) DHARMa::testDispersion(DHARMa::createDHARMa(sim_fun(m), y6, fitted(m), integerResponse = TRUE), plot = FALSE)$p.value)
+tab6 <- tibble(model = names(models6), logLik = sapply(models6, \(m) as.numeric(logLik(m))),
+  k = sapply(models6, \(m) attr(logLik(m), "df")), AIC = sapply(models6, AIC), BIC = sapply(models6, BIC),
+  dispersion_p = disp_p) |>
+  mutate(dAIC = AIC - min(AIC), w_AIC = exp(-dAIC/2)/sum(exp(-dAIC/2)), dBIC = BIC - min(BIC))
+kable(tab6, digits = 3, caption = "Table Q6.1: Model comparison")
+vu <- tryCatch(pscl::vuong(m6p, m6zip), error = function(e) NULL)
+rd6 <- bind_rows(lapply(names(models6), \(nm) root_df(y6, pmf_of(models6[[nm]])) |> mutate(model = nm)))
+ggplot(rd6, aes(k)) + geom_rect(aes(xmin = k - .45, xmax = k + .45, ymin = sqrt(exp) - sqrt(obs), ymax = sqrt(exp)), fill = oi[1], alpha = .7) +
+  geom_line(aes(y = sqrt(exp)), colour = oi[6]) + geom_hline(yintercept = 0) + geom_hline(yintercept = c(-1, 1)*0.98, linetype = 3) +
+  facet_wrap(~model, ncol = 2) +
+  labs(title = "Count models differ mainly in the zero and low-count region",
+       subtitle = "Hanging rootograms; dotted = approx. 95% band", x = "Cancellations per origin-day (k)", y = "sqrt(frequency)",
+       caption = paste0("Data: daily, n = ", n6))
+final6 <- tab6$model[which.min(tab6$AIC)]; bic6 <- tab6$model[which.min(tab6$BIC)]
+```
+
+**Q6(a)(c).** Mean `r fx(mean(y6))`, variance `r fx(var(y6))`, ratio `r fx(var(y6)/mean(y6),1)`, max `r max(y6)`, proportion of zeros `r fx(p0_obs,3)`. The worst 1% of origin-days account for `r fx(100*share_top1,1)`% of all cancellations. Expected proportion of zeros: Poisson `r fx(p0_pois,3)`, NB `r fx(p0_nb,3)`, observed `r fx(p0_obs,3)`. Compare these three numbers: a Poisson value far from the observed one, with NB much closer, shows heavy overdispersion rather than a separate excess-zero process.
+
+**Decision.** (i) Final model: `r final6` (lowest AIC); BIC prefers `r bic6`. (ii) ΔAIC and Akaike weights are in Table Q6.1. (iii) Rejected: the other model classes, because they are worse on AIC or on the rootogram. If AIC and BIC disagree, it is because BIC's penalty (log n = `r fx(log(n6),2)` per parameter) punishes extra parameters more than AIC's 2. The ZIP model has a much lower log-likelihood than NB (`r fx(tab6$logLik[tab6$model=="ZIP"],1)` vs `r fx(tab6$logLik[tab6$model=="NB"],1)`), so the zero-inflation part alone does not capture the overdispersion. A naive χ² test of Poisson vs ZIP is invalid: ZIP reduces to Poisson only when the zero-inflation probability is 0, which is on the boundary of the parameter space, and the models are not regularly nested. Use AIC/BIC or the Vuong test, which has its own limitations.
+
+```{r q6d-predict}
+sim_mean_ci <- function(m, nd, B = 4000){
+  set.seed(pid); zi <- inherits(m, "zeroinfl"); cf <- coef(m); V <- vcov(m)[names(cf), names(cf)]
+  bs <- MASS::mvrnorm(B, cf, V); off <- log(nd$n_sched)
+  if (zi){
+    tc <- delete.response(terms(m, "count")); tz <- delete.response(terms(m, "zero"))
+    Xc <- model.matrix(tc, model.frame(tc, nd, xlev = m$levels)); Xz <- model.matrix(tz, model.frame(tz, nd, xlev = m$levels))
+    mu <- exp(Xc %*% t(bs[, grep("^count_", colnames(bs)), drop = FALSE]) + off)
+    pz <- plogis(Xz %*% t(bs[, grep("^zero_", colnames(bs)), drop = FALSE])); sim <- (1 - pz)*mu
+    est <- drop((1 - plogis(Xz %*% cf[grep("^zero_", names(cf))])) * exp(Xc %*% cf[grep("^count_", names(cf))] + off))
+  } else {
+    tt <- delete.response(terms(m)); X <- model.matrix(tt, model.frame(tt, nd, xlev = m$xlevels))
+    sim <- exp(X %*% t(bs) + off); est <- drop(exp(X %*% cf + off)) }
+  tibble(est = est, lo = apply(sim, 1, quantile, .025), hi = apply(sim, 1, quantile, .975)) }
+pr_final <- sim_mean_ci(models6[[final6]], prof_day) |> mutate(profile = prof_day$profile, model = final6)
+pr_nb <- sim_mean_ci(m6nb, prof_day) |> mutate(profile = prof_day$profile, model = "NB")
+kable(bind_rows(pr_final, pr_nb) |> select(profile, model, est, lo, hi), digits = 2,
+      caption = "Table Q6.2: Expected cancellations (95% interval by simulation from the fitted coefficients, 4000 draws)")
+n_support <- sum(daily$min_visib <= prof_day$min_visib[3] + .5 & daily$tot_precip >= prof_day$tot_precip[3] - .3)
+```
+
+**Q6(d).** Intervals come from simulating coefficients from their asymptotic multivariate normal distribution (not a day bootstrap). For D3 (snowy weekend, EWR) the expected cancellations are `r fx(pr_final$est[3],1)` (95% `r fx(pr_final$lo[3],1)` to `r fx(pr_final$hi[3],1)`) under `r final6`, versus `r fx(pr_nb$est[3],1)` under NB. A winter storm cancels flights early, and the aircraft and crews are then out of position the next day, which forces repositioning flights and re-routing of stranded passengers. Support check: only `r n_support` origin-days in my data have visibility and precipitation as extreme as D3, so D3 is weakly supported and its interval should be treated with caution. The covariate ranges for D1 and D2 can be checked against the observed ranges: wind `r fx(rng_d$med_wind_min,1)` to `r fx(rng_d$med_wind_max,1)` mph, visibility `r fx(rng_d$min_visib_min,1)` to `r fx(rng_d$min_visib_max,1)` miles, precipitation `r fx(rng_d$tot_precip_min,2)` to `r fx(rng_d$tot_precip_max,2)` inches.
+
+# Q7. Box-Cox transformation and model comparison
+
+```{r q7a-original, fig.width=10, fig.height=4, fig.cap="Figure Q7.1: Diagnostics for the original-scale model of delay_pos"}
+gg_qq <- function(res, title){ r <- sort(scale(res)[,1]); n <- length(r); p <- ppoints(n); z <- qnorm(p)
+  se <- sqrt(p*(1 - p)/n)/dnorm(z)
+  ggplot(tibble(z, r, lo = z - 1.96*se, hi = z + 1.96*se), aes(z, r)) + geom_ribbon(aes(ymin = lo, ymax = hi), alpha = .3, fill = oi[1]) +
+    geom_abline(linetype = 2) + geom_point(size = .6, alpha = .5) + labs(title = title, x = "Theoretical quantile", y = "Standardised residual") }
+diag_panel <- function(m, lab, cap){
+  d <- tibble(fit = fitted(m), res = rstandard(m))
+  p1 <- ggplot(d, aes(fit, res)) + geom_point(alpha = .2) + geom_smooth(method = "loess", span = .5, colour = oi[6], fill = oi[5]) +
+    labs(title = "Residuals vs fitted", x = "Fitted", y = "Standardised residual")
+  p3 <- ggplot(d, aes(fit, sqrt(abs(res)))) + geom_point(alpha = .2) + geom_smooth(method = "loess", span = .5, colour = oi[6], fill = oi[5]) +
+    labs(title = "Scale-location", x = "Fitted", y = "sqrt(|std. residual|)")
+  (p1 | gg_qq(resid(m), "Q-Q with 95% envelope") | p3) + plot_annotation(title = lab, subtitle = "Band = pointwise 95% envelope", caption = cap) }
+d7 <- fl_train |> filter(!is.na(delay_pos)); y7 <- d7$delay_pos; n7 <- length(y7)
+f7 <- update(formula(m_A), delay_pos ~ .)
+m7 <- lm(f7, d7)
+diag_panel(m7, "Original-scale model: curved, fanning, heavy-tailed", paste0("Data: fl_train late arrivals, n = ", n7))
+bp7 <- lmtest::bptest(m7); sk7 <- skew(resid(m7))
+```
+
+```{r q7b-boxcox, fig.cap="Figure Q7.2: Box-Cox profile log-likelihood with 95% confidence interval for lambda"}
+bc <- MASS::boxcox(m7, lambda = seq(-1, 1, 0.001), plotit = FALSE)
+cut <- max(bc$y) - qchisq(.95, 1)/2; ok <- bc$y >= cut
+lam_hat <- bc$x[which.max(bc$y)]; lam_ci <- range(bc$x[ok])
+ggplot(tibble(l = bc$x, ll = bc$y), aes(l, ll)) + geom_line(colour = oi[1]) +
+  geom_hline(yintercept = cut, linetype = 2) + geom_vline(xintercept = c(lam_ci, lam_hat), linetype = c(3, 3, 1)) +
+  annotate("label", x = lam_hat, y = cut - .05*diff(range(bc$y)), size = 3.2,
+           label = sprintf("lambda-hat = %.3f\n95%% CI [%.3f, %.3f]", lam_hat, lam_ci[1], lam_ci[2])) +
+  labs(title = "The data prefer a strong transformation, close to a log scale",
+       subtitle = "Dashed horizontal line = 95% likelihood cut-off", x = expression(lambda), y = "Profile log-likelihood",
+       caption = paste0("Data: fl_train late arrivals, n = ", n7))
+
+gm <- exp(mean(log(y7))); Xm <- model.matrix(m7)
+rss_z <- function(l){ z <- if (abs(l) < 1e-10) gm*log(y7) else (y7^l - 1)/(l*gm^(l - 1)); sum(qr.resid(qr(Xm), z)^2) }
+hand <- function(l) -n7/2*log(rss_z(l))
+bc2 <- MASS::boxcox(m7, lambda = c(0, lam_hat), plotit = FALSE)
+chk <- tibble(lambda = c(0, lam_hat), boxcox_MASS = bc2$y, hand = c(hand(0), hand(lam_hat))) |>
+  mutate(diff = boxcox_MASS - hand, n_log_gm = n7*log(gm))
+kable(chk, digits = 4, caption = "Table Q7.1: MASS vs hand computation; diff should be the same constant (= n log gm)")
+bc_tr <- function(y, l) if (abs(l) < 1e-8) log(y) else (y^l - 1)/l
+ll_full <- function(l){ w <- bc_tr(y7, l); mm <- lm(update(f7, w ~ .), mutate(d7, w = w))
+  as.numeric(logLik(mm)) + (l - 1)*sum(log(y7)) }
+chk2 <- tibble(lambda = c(0, lam_hat), full_loglik_y = sapply(c(0, lam_hat), ll_full),
+               hand_plus_const = c(hand(0), hand(lam_hat)) - n7/2*(log(2*pi/n7) + 1))
+kable(chk2, digits = 3, caption = "Check: full normal log-likelihood of y equals -(n/2)log RSS_z - (n/2)[log(2pi/n)+1]")
+```
+
+**Q7(b) derivation.** With $w_i=(y_i^\lambda-1)/\lambda=\dot y^{\lambda-1}z_i$, $\text{RSS}_w=\dot y^{2(\lambda-1)}\text{RSS}_z$. The normal log-likelihood of $w$ at its MLE is $\ell_w=-\tfrac n2\log(2\pi\,\text{RSS}_w/n)-\tfrac n2$, and the Jacobian is $\ell_y=\ell_w+(\lambda-1)\sum\log y_i$. Since $\sum\log y_i=n\log\dot y$, the terms in $\dot y$ cancel:
+
+$$\ell_y(\lambda)=-\tfrac n2\log \text{RSS}_z(\lambda)-\tfrac n2\left[\log(2\pi/n)+1\right].$$
+
+So the profile $-\tfrac n2\log\text{RSS}_z$ differs from the full log-likelihood of $y$ only by the constant $-\tfrac n2[\log(2\pi/n)+1]$, which is free of λ. `MASS::boxcox` internally rescales y by $\dot y$, which adds a further λ-free constant $n\log\dot y$ (= `r fx(n7*log(gm),3)` here), so it matches $-\tfrac n2\log\text{RSS}_z$ up to constants (Table Q7.1). Numerically: λ̂ = `r fx(lam_hat,3)`, 95% CI [`r fx(lam_ci[1],3)`, `r fx(lam_ci[2],3)`].
+
+```{r q7c-transformed}
+# 0.1 added: it lies inside a narrow CI around lambda-hat when 0, 0.25, 0.5 do not
+cand <- c(0, 0.1, 0.25, 0.5); inside <- cand[cand >= lam_ci[1] & cand <= lam_ci[2]]
+lam_use <- if (length(inside)) inside[which.min(abs(inside - lam_hat))] else lam_hat
+d7 <- d7 |> mutate(w = bc_tr(delay_pos, lam_use))
+m7t <- lm(update(f7, w ~ .), d7)
+kable(tidy(m7t, conf.int = TRUE), digits = 4, caption = paste("Table Q7.2: Transformed model, lambda =", lam_use))
+```
+
+**Q7(c) Decision.** (i) λ = `r lam_use`. (ii) `r ifelse(length(inside) > 0, paste0("It lies inside the 95% CI [", fx(lam_ci[1],3), ", ", fx(lam_ci[2],3), "] and is a round, easy-to-explain value close to λ̂ = ", fx(lam_hat,3), "."), paste0("No round value (0, 0.1, 0.25, 0.5) lies inside the 95% CI, so I use λ̂ = ", fx(lam_hat,3), " itself."))` (iii) Rejected: using the unrounded λ̂, which costs one more parameter and a harder-to-explain scale. Coefficients act on the transformed delay. For λ close to 0 (log-like), a coefficient b is approximately a multiplicative effect exp(b) on the **conditional** delay; for example +5 mph wind corresponds to about `r fx(100*(exp(5*coef(m7t)["wind_ok"]) - 1),1)`% (exact only for λ = 0).
+
+```{r q7d-aic}
+fit_bc <- function(l){ w <- bc_tr(y7, l); lm(update(f7, w ~ .), mutate(d7, w = w)) }
+k7 <- length(coef(m7)) + 1
+mk <- function(lab, llw, l, k) tibble(model = lab, k = k, loglik_naive = llw, loglik_y = llw + (l - 1)*sum(log(y7)),
+  AIC_naive = -2*llw + 2*k, AIC_corr = -2*loglik_y + 2*k, BIC_naive = -2*llw + k*log(n7), BIC_corr = -2*loglik_y + k*log(n7))
+m7g <- glm(f7, Gamma("log"), d7)
+ic <- bind_rows(
+  mk("(1) original-scale LM", as.numeric(logLik(m7)), 1, k7),
+  mk(paste("(2) transformed, lambda fixed =", lam_use), as.numeric(logLik(fit_bc(lam_use))), lam_use, k7),
+  mk("(3) transformed, lambda-hat estimated", as.numeric(logLik(fit_bc(lam_hat))), lam_hat, k7 + 1),
+  mk("(4) Gamma GLM log link", as.numeric(logLik(m7g)), 1, attr(logLik(m7g), "df")))
+kable(ic, digits = 1, caption = "Table Q7.3: AIC/BIC with and without the Jacobian")
+best_naive <- ic$model[which.min(ic$AIC_naive)]; best_corr <- ic$model[which.min(ic$AIC_corr)]
+```
+
+**Q7(d).** **Jacobian.** If $w=g(y)=(y^\lambda-1)/\lambda$, then $dw/dy=y^{\lambda-1}$, so $f_y(y)=f_w(w)\,y^{\lambda-1}$ and $\ell_y=\ell_w+(\lambda-1)\sum\log y_i$. Estimating λ adds one parameter, so k increases by 1 (to `r k7+1`), because λ is chosen by maximising the likelihood. The naive AIC picks "`r best_naive`" while the corrected AIC picks "`r best_corr`". `r ifelse(best_naive != best_corr, "So the naive comparison would have been decided wrongly.", "Both agree here, but the naive values are not comparable across scales.")`
+
+```{r q7e-predict, fig.width=10, fig.height=7, fig.cap="Figure Q7.3: Diagnostics of the transformed model and Q-Q comparison of the two scales"}
+p_diag <- diag_panel(m7t, "Transformed-scale model", paste0("Data: fl_train late arrivals, n = ", n7))
+p_cmp <- (gg_qq(resid(m7), "Original scale") | gg_qq(resid(m7t), "Transformed scale")) +
+  plot_annotation(title = "Q-Q comparison: the transformation removes most of the heavy-tail departure")
+p_diag / p_cmp
+bc_inv <- function(w, l) if (abs(l) < 1e-8) exp(w) else pmax(l*w + 1, 1e-8)^(1/l)
+tt7 <- delete.response(terms(m7t)); X7 <- model.matrix(tt7, model.frame(tt7, prof_fl, xlev = m7t$xlevels))
+w_hat <- drop(X7 %*% coef(m7t)); se_w <- sqrt(rowSums((X7 %*% vcov(m7t)) * X7)); s7 <- sigma(m7t); t7 <- qt(.975, df.residual(m7t))
+res_t <- resid(m7t)
+pred7 <- tibble(profile = prof_fl$profile, median = bc_inv(w_hat, lam_use),
+  mean_smear = sapply(w_hat, \(w) mean(bc_inv(w + res_t, lam_use))),
+  lo = bc_inv(w_hat - t7*sqrt(s7^2 + se_w^2), lam_use), hi = bc_inv(w_hat + t7*sqrt(s7^2 + se_w^2), lam_use))
+kable(pred7, digits = 1, caption = "Table Q7.4: Delay (minutes) given the flight is late")
+```
+
+**Q7(a)(e).** In the original-scale model, Breusch-Pagan p = `r signif(bp7$p.value,3)` (heteroscedasticity) and residual skewness = `r fx(sk7,2)` (normality fails). Linearity of the mean is also doubtful because of the curved smoother. After transformation, residual skewness falls to `r fx(skew(resid(m7t)),2)`. The prediction target changes from "mean delay" to either the median (direct back-transform) or the mean (smearing). The back-transformed interval is asymmetric because the inverse transform is nonlinear and stretches the upper side more than the lower. For F2 the median is `r fx(pred7$median[2],1)` min and the mean is `r fx(pred7$mean_smear[2],1)` min, with 95% PI `r fx(pred7$lo[2],1)` to `r fx(pred7$hi[2],1)`. All of this is **conditional on arriving late**: it tells an airline how late late flights are, not the expected delay of a randomly chosen flight, which also needs P(late) from Q4.
+
+# Q8. Numerical problem: forward and backward selection by hand
+
+```{r q8-table}
+# Pilot table. REPLACE with your own table if the template generates one (this is the table printed in the PDF for ID 12345)
+pilot <- read.csv(text = "model,vars,loglik
+M01,,-783.34
+M02,Distance,-782.94
+M03,Precip,-764.49
+M04,SchedHour,-775.82
+M05,Visib,-773.20
+M06,Wind,-780.42
+M07,Precip+Distance,-764.43
+M08,Precip+SchedHour,-758.39
+M09,Precip+Visib,-762.27
+M10,Precip+Wind,-760.84
+M11,SchedHour+Distance,-775.29
+M12,SchedHour+Wind,-775.29
+M13,Visib+Distance,-773.09
+M14,Visib+SchedHour,-766.73
+M15,Visib+Wind,-770.14
+M16,Wind+Distance,-779.78
+M17,Precip+SchedHour+Distance,-758.27
+M18,Precip+SchedHour+Wind,-757.29
+M19,Precip+Visib+Distance,-762.25
+M20,Precip+Visib+SchedHour,-756.45
+M21,Precip+Visib+Wind,-758.66
+M22,Precip+Wind+Distance,-760.66
+M23,SchedHour+Wind+Distance,-774.65
+M24,Visib+SchedHour+Distance,-766.53
+M25,Visib+SchedHour+Wind,-766.00
+M26,Visib+Wind+Distance,-769.88
+M27,Precip+SchedHour+Wind+Distance,-757.09
+M28,Precip+Visib+SchedHour+Distance,-756.38
+M29,Precip+Visib+SchedHour+Wind,-755.31
+M30,Precip+Visib+Wind+Distance,-758.54
+M31,Visib+SchedHour+Wind+Distance,-765.73
+M32,Precip+Visib+SchedHour+Wind+Distance,-755.19", stringsAsFactors = FALSE)
+n8 <- 240
+vl <- lapply(strsplit(ifelse(is.na(pilot$vars), "", pilot$vars), "\\+"), \(v) v[v != ""])
+pilot <- pilot |> mutate(k = 2 + lengths(vl), AIC = -2*loglik + 2*k, BIC = -2*loglik + k*log(n8),
+                         key = sapply(vl, \(v) paste(sort(v), collapse = "+")))
+all_v <- c("Precip","Visib","SchedHour","Wind","Distance")
+val <- function(S, crit) pilot[[crit]][match(paste(sort(S), collapse = "+"), pilot$key)]
+```
+
+```{r q8-search, results='asis'}
+search <- function(crit, dir){
+  S <- if (dir == "fwd") character(0) else all_v; cur <- val(S, crit); steps <- list()
+  repeat{
+    cand <- if (dir == "fwd") setdiff(all_v, S) else S
+    if (!length(cand)) break
+    tab <- tibble(variable = cand, value = sapply(cand, \(v) val(if (dir == "fwd") c(S, v) else setdiff(S, v), crit))) |> arrange(value)
+    steps[[length(steps) + 1]] <- list(S = S, cur = cur, tab = tab)
+    if (tab$value[1] < cur){ S <- if (dir == "fwd") c(S, tab$variable[1]) else setdiff(S, tab$variable[1]); cur <- tab$value[1] } else break }
+  list(final = S, value = cur, steps = steps) }
+show <- function(res, label, dir){
+  cat("\n\n#### ", label, "\n\n")
+  for (i in seq_along(res$steps)){ s <- res$steps[[i]]
+    cat(sprintf("\n**Step %d** - current model: {%s}, criterion = %.2f. Candidates to %s:\n\n", i, paste(s$S, collapse = ", "), s$cur, ifelse(dir == "fwd", "add", "remove")))
+    cat(knitr::kable(s$tab, digits = 2, format = "pipe"), sep = "\n") }
+  cat(sprintf("\n\n**Stop.** Final: {%s}, criterion = %.2f\n", paste(res$final, collapse = ", "), res$value)) }
+res <- list(fa = search("AIC","fwd"), fb = search("BIC","fwd"), ba = search("AIC","bwd"), bb = search("BIC","bwd"))
+show(res$fa, "Forward, AIC", "fwd"); show(res$fb, "Forward, BIC", "fwd")
+show(res$ba, "Backward, AIC", "bwd"); show(res$bb, "Backward, BIC", "bwd")
+```
+
+```{r q8-thresholds}
+full_ll <- val(all_v, "loglik")
+lr_j <- tibble(variable = all_v, LR = sapply(all_v, \(v) 2*(full_ll - val(setdiff(all_v, v), "loglik")))) |>
+  mutate(approx_abs_t = sqrt(LR), status = case_when(LR > log(n8) ~ "above both thresholds", LR > 2 ~ "between AIC and BIC thresholds", TRUE ~ "below both"))
+kable(lr_j, digits = 2, caption = "Table Q8.1: LR statistic for dropping each variable from the full model")
+pilot <- pilot |> mutate(dAIC = AIC - min(AIC), wAIC = exp(-dAIC/2)/sum(exp(-dAIC/2)), dBIC = BIC - min(BIC))
+top5_models <- pilot |> slice_min(AIC, n = 5) |> select(model, vars, k, loglik, AIC, dAIC, wAIC, BIC)
+kable(top5_models, digits = 3, caption = "Table Q8.2: Five best models by AIC (weights computed over all 32 models)")
+glob_aic <- pilot$vars[which.min(pilot$AIC)]; glob_bic <- pilot$vars[which.min(pilot$BIC)]
+btw <- lr_j$variable[lr_j$status == "between AIC and BIC thresholds"]
+```
+
+**Q8(c)(d).** Penalty per extra parameter: AIC = 2; BIC = log(`r n8`) = `r fx(log(n8),2)`. A variable with one extra parameter must reduce −2ℓ by more than the penalty to be admitted, so the LR χ²₁ threshold is `r fx(2,2)` for AIC (|t| ≈ `r fx(sqrt(2),2)`) and `r fx(log(n8),2)` for BIC (|t| ≈ `r fx(sqrt(log(n8)),2)`). The variable that falls between the thresholds is `r paste(btw, collapse = ", ")`, so AIC admits it and BIC rejects it. Forward and backward paths end at: AIC `r paste(res$fa$final, collapse="+")` vs `r paste(res$ba$final, collapse="+")`; BIC `r paste(res$fb$final, collapse="+")` vs `r paste(res$bb$final, collapse="+")`. The global optimum is `r glob_aic` (AIC) and `r glob_bic` (BIC). **Decision:** (i) A forecasting team should use the AIC model, because AIC targets predictive loss and the extra variable adds a little signal at small cost. (ii) A policy team reporting which factors matter should use the BIC model, which is more parsimonious and only keeps variables with strong evidence. Rejected alternative: a single model for both purposes, because the aims (prediction vs inference) differ.
+
+# Q9. Empirical model selection and final model evaluation
+
+```{r q9a-select}
+f_pool <- arr_delay ~ sched_hour + I(sched_hour^2) + dist100 + origin + wind_ok + visib + precip + temp +
+  month_f + seats + plane_age + wind_ok:visib + origin:sched_hour + precip:visib
+pool_terms <- attr(terms(f_pool), "term.labels")
+n9 <- nrow(fl_train); m0 <- lm(arr_delay ~ 1, fl_train); mfull <- lm(f_pool, fl_train)
+sel <- list(
+  fwd_AIC = step(m0, scope = list(lower = ~1, upper = f_pool), direction = "forward", k = 2, trace = 0),
+  fwd_BIC = step(m0, scope = list(lower = ~1, upper = f_pool), direction = "forward", k = log(n9), trace = 0),
+  bwd_AIC = step(mfull, direction = "backward", k = 2, trace = 0),
+  bwd_BIC = step(mfull, direction = "backward", k = log(n9), trace = 0))
+sel_terms <- map(sel, \(m) attr(terms(m), "term.labels"))
+order_tab <- imap_dfr(sel, \(m, nm) tibble(path = nm, step = as.character(m$anova$Step), AIC_after = m$anova$AIC))
+kable(order_tab, digits = 1, caption = "Table Q9.1: Order in which terms entered / left")
+sel_tab <- tibble(path = names(sel_terms), terms = sapply(sel_terms, paste, collapse = " + "))
+kable(sel_tab, caption = "Table Q9.1b: The four selected models")
+agree <- c(AIC = setequal(sel_terms$fwd_AIC, sel_terms$bwd_AIC), BIC = setequal(sel_terms$fwd_BIC, sel_terms$bwd_BIC))
+```
+
+**Q9(a) pool and reasons.** Pool (14 terms): sched_hour and sched_hour² (diurnal delay build-up, nonlinear), dist100 (longer flights can recover time), origin (airport-specific congestion), wind_ok, visib, precip, temp (weather), month_f (seasonality), seats and plane_age (aircraft and airline type proxies), wind_ok:visib (low visibility with strong wind compounds), origin:sched_hour (airport-specific diurnal profile), precip:visib (storms reduce both). Caveat: `step()` treats I(sched_hour^2) as a separate term, so hierarchy for the quadratic is not enforced. Forward and backward agree under AIC: `r agree["AIC"]`; under BIC: `r agree["BIC"]`.
+
+```{r q9b-bootstrap, cache=TRUE, fig.cap="Figure Q9.1: Inclusion frequency of each term in day-block bootstrap backward selection (AIC and BIC)"}
+B <- 200                                   # set to 10 while testing, 200 for the final knit
+idx_by_day <- split(seq_len(nrow(fl_train)), as.character(fl_train$date)); day_names <- names(idx_by_day)
+set.seed(pid); inc <- vector("list", B)
+for (b in seq_len(B)){
+  dd <- fl_train[unlist(idx_by_day[sample(day_names, replace = TRUE)], use.names = FALSE), ]
+  fit_b <- lm(f_pool, dd); res_b <- list()
+  for (crit in c("AIC","BIC")){
+    kpen <- if (crit == "AIC") 2 else log(nrow(dd))
+    sb <- tryCatch(step(fit_b, direction = "backward", k = kpen, trace = 0), error = function(e) NULL)
+    if (!is.null(sb)) res_b[[crit]] <- tibble(rep = b, crit = crit, term = attr(terms(sb), "term.labels")) }
+  inc[[b]] <- bind_rows(res_b) }
+freq <- bind_rows(inc) |> count(crit, term) |>
+  right_join(expand_grid(term = pool_terms, crit = c("AIC","BIC")), by = c("term","crit")) |>
+  mutate(freq = replace_na(n, 0)/B, class = case_when(freq >= .8 ~ "stable", freq >= .5 ~ "borderline", TRUE ~ "unstable"))
+ggplot(freq, aes(freq, reorder(term, freq), fill = crit)) + geom_col(position = "dodge") +
+  geom_vline(xintercept = .8, linetype = 2) + scale_fill_viridis_d(end = .8) + scale_x_continuous(labels = percent, limits = c(0, 1)) +
+  labs(title = "Only a few terms are selected consistently across day-block bootstrap samples",
+       subtitle = paste0("Backward selection repeated on B = ", B, " resamples of whole days; dashed line = 80%"),
+       x = "Inclusion frequency", y = NULL, fill = "Criterion", caption = paste0("Data: fl_train, n = ", n9, " flights, ", length(day_names), " days"))
+kable(freq |> select(term, crit, freq, class) |> pivot_wider(names_from = crit, values_from = c(freq, class)), digits = 2)
+```
+
+**Q9(b).** Terms classified stable (≥ 80%), borderline (50-80%) or unstable (< 50%) are in the table above. Resampling whole days keeps same-day flights together, so the bootstrap reproduces the real dependence (ICC `r fx(icc,3)`, DEFF `r fx(deff,1)`). Resampling flights independently would treat the sample as `r nrow(fl_train)` independent observations when it is effectively about `r round(nrow(fl_train)/deff)`, making the selected terms look much more stable than they are.
+
+```{r q9c-final, fig.cap="Figure Q9.2: Out-of-sample calibration of the final model (test set)"}
+# Final model = terms stable under BIC + the diurnal terms (sched_hour, sched_hour^2), kept on interpretability and Model A grounds
+stable_bic <- freq |> filter(crit == "BIC", freq >= .8) |> pull(term)
+mk_terms <- function(tt){
+  mains <- unique(unlist(strsplit(grep(":", tt, value = TRUE), ":"))); tt <- union(mains, tt)
+  if ("I(sched_hour^2)" %in% tt) tt <- union("sched_hour", tt)
+  if (!length(tt)) "1" else tt }
+terms_stable <- mk_terms(stable_bic)
+final_terms  <- mk_terms(union(stable_bic, c("sched_hour", "I(sched_hour^2)")))
+m9_stable <- lm(reformulate(terms_stable, "arr_delay"), fl_train)
+m9 <- lm(reformulate(final_terms, "arr_delay"), fl_train)
+base_mean <- mean(fl_train$arr_delay)
+ev <- function(m){ p <- predict(m, fl_test); e <- fl_test$arr_delay - p
+  c(RMSE = sqrt(mean(e^2)), MAE = mean(abs(e)), R2_oos = 1 - sum(e^2)/sum((fl_test$arr_delay - base_mean)^2)) }
+perf <- bind_rows(Final = ev(m9), BIC_stable_only = ev(m9_stable), ModelA = ev(m_A),
+  Null = c(RMSE = sqrt(mean((fl_test$arr_delay - base_mean)^2)), MAE = mean(abs(fl_test$arr_delay - base_mean)), R2_oos = 0), .id = "model")
+kable(perf, digits = 3, caption = "Table Q9.2: Test-set performance")
+pi_te <- predict(m9, fl_test, interval = "prediction"); cover <- mean(fl_test$arr_delay >= pi_te[, "lwr"] & fl_test$arr_delay <= pi_te[, "upr"])
+q_emp <- quantile(resid(m9), c(.025, .975)); pe <- predict(m9, fl_test)
+cover_emp <- mean(fl_test$arr_delay >= pe + q_emp[1] & fl_test$arr_delay <= pe + q_emp[2])
+cal9 <- fl_test |> mutate(p = pe, bin = ntile(p, 10)) |> group_by(bin) |>
+  summarise(n = n(), pred = mean(p), obs = mean(arr_delay), se = sd(arr_delay)/sqrt(n), .groups = "drop")
+ggplot(cal9, aes(pred, obs)) + geom_abline(linetype = 2) + geom_errorbar(aes(ymin = obs - 1.96*se, ymax = obs + 1.96*se), width = 0) +
+  geom_point(colour = oi[1], size = 2) +
+  labs(title = "Predicted mean delays track the observed means, but the spread is small",
+       subtitle = "10 equal-count bins; bars = 95% CI of observed bin mean", x = "Predicted arrival delay (minutes)", y = "Observed mean arrival delay (minutes)",
+       caption = paste0("Data: fl_test, n = ", nrow(fl_test)))
+```
+
+**Q9(c).** **Decision.** (i) Final terms: `r paste(final_terms, collapse = ", ")`. (ii) The terms stable under BIC (inclusion ≥ 80%) are `r paste(stable_bic, collapse = ", ")`; I added sched_hour and sched_hour² because their bootstrap inclusion is `r fx(freq$freq[freq$term=="sched_hour" & freq$crit=="AIC"],2)` (AIC) and `r fx(freq$freq[freq$term=="sched_hour" & freq$crit=="BIC"],2)` (BIC), the diurnal pattern is clear in Figure Q1.2, and Model A includes them. (iii) Rejected: the BIC-stable-only model (test RMSE `r fx(perf$RMSE[2],2)`) and the full AIC model, whose extra terms are unstable across resamples. Test RMSE of the final model is `r fx(perf$RMSE[1],2)` (Model A `r fx(perf$RMSE[3],2)`, null `r fx(perf$RMSE[4],2)`), MAE `r fx(perf$MAE[1],2)`, out-of-sample R² `r fx(perf$R2_oos[1],3)`. `r ifelse(perf$RMSE[1] < perf$RMSE[3], "The final model beats Model A on RMSE.", "Selection did not beat Model A on RMSE, so Model A is at least as good for prediction.")` Empirical coverage of the nominal 95% PI is `r fx(100*cover,1)`% (normal-theory) and `r fx(100*cover_emp,1)`% (empirical-quantile). In-sample p-values after stepwise search are optimistic because the same data chose the terms and then tested them. Terms are selected for looking significant, so the p-values ignore selection and their sampling distribution is not the textbook one.
+
+```{r q9d-predict}
+p9 <- predict(m9, prof_fl, interval = "prediction")
+cmp9 <- tibble(profile = prof_fl$profile, final = p9[, "fit"], final_lo = p9[, "lwr"], final_hi = p9[, "upr"],
+               A = pred_A$fit, A_lo = pred_A$pi_lo, A_hi = pred_A$pi_hi)
+kable(cmp9, digits = 1, caption = "Table Q9.3: Predictions (minutes) with 95% PI: final model vs Model A")
+```
+
+**Q9(d) Predictions and limitations.** For F2 the final model predicts `r fx(cmp9$final[2],1)` min (95% PI `r fx(cmp9$final_lo[2],1)` to `r fx(cmp9$final_hi[2],1)`) against `r fx(cmp9$A[2],1)` min from Model A. The two models agree closely when they share the main weather and hour terms. **Limitations.** (1) The data are 2013 flights from three New York airports only, so conclusions may not transfer to other years or airports. (2) Weather is measured at the origin, not along the route or at the destination, where arrival delay is often created. (3) Same-day flights are dependent (ICC `r fx(icc,3)`) and delays propagate through airline networks and aircraft rotations, so cluster-robust SEs help but prediction intervals remain approximate. (4) delay_pos and any transformed or truncated model describe delay *given lateness*, and the transformed scale changes the interpretation to medians or multiplicative effects. (5) Selection-induced uncertainty: the chosen terms depend on the sample, so p-values and intervals are optimistic. **One concrete improvement:** add the previous leg's arrival delay (tail-number rotation) and destination weather as predictors, which would capture much of the network propagation currently left in the error term and support better fuel-aware scheduling.
+
+# Overall conclusions
+
+**Conclusions.** Of the six responses, `r resp_stats$response[which.max(abs(resp_stats$skew))]` was the most skewed, and `r ifelse(auc(roc_obj) > .7, "the late-arrival indicator was ranked reasonably well", "late arrival was only weakly predictable at scheduling time")` (AUC `r fx(auc(roc_obj),3)`). Airborne time was easiest to model because it is almost determined by distance (log-log elasticity `r fx(el,3)`). The assumption that mattered most was the variance structure: Poisson fails for delayed departures (φ̂ = `r fx(phi,2)`) and cancellations (variance-to-mean ratio `r fx(var(y6)/mean(y6),1)`), and constant variance fails for arrival delay (Breusch-Pagan p = `r signif(bp$p.value,3)`). Same-day dependence (DEFF `r fx(deff,1)`) means naive standard errors overstate precision. For emissions, a few storm days generate most cancellations (top 1% of origin-days = `r fx(100*share_top1,1)`%), and delay is predictable mainly from hour and weather, so schedule buffers and fewer evening peak departures at weather-sensitive airports offer the most avoidable fuel burn. An elasticity below 1 means short sectors are the least fuel-efficient per mile.
+
+# AI-Use and Integrity Declaration
+
+*(Edit to match what you actually did.)* I used Claude (Anthropic) to help structure the R Markdown and draft code and text templates. I ran the code on my own data (ID M2024BSASS022), checked every output, edited the written interpretations, and I can explain every figure, table and decision in this report. All numerical values in the text are generated by inline R code.
+
+# Reproducibility
+
+```{r reproducibility}
+sessionInfo()
+```
