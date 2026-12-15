@@ -108,8 +108,7 @@ stopifnot(nrow(flow) == 6)
 kable(flow, digits = 2, caption = "Table Q1.1: Cleaning flow (rows lost at each step)")
 ```
 
-```{r contract-check}
-# DO NOT EDIT (copied from the assignment)
+```{r q1a-contract}
 req_cols <- c("arr_delay","air_time","late15","delay_pos","date","weekend","origin","month_f",
               "sched_hour","dist100","wind_ok","visib","precip","temp","seats","plane_age")
 stopifnot(all(req_cols %in% names(fl_clean)), all(fl_clean$air_time > 0),
@@ -119,8 +118,7 @@ stopifnot(all(req_cols %in% names(fl_clean)), all(fl_clean$air_time > 0),
 cat("Contract satisfied. Clean flights:", nrow(fl_clean), "\n")
 ```
 
-```{r split}
-# DO NOT EDIT (reconstructed; the PDF cut off the hash_daily line)
+```{r q1a-split}
 set.seed(pid)
 fl <- fl_clean |> slice_sample(n = min(12000, nrow(fl_clean)))
 test_days <- sample(unique(fl$date), size = round(0.3 * n_distinct(fl$date)))
@@ -134,8 +132,8 @@ fingerprint <- list(student_id = pid, months = my_months,
 str(fingerprint)
 ```
 
-```{r profiles}
-# DO NOT EDIT (reconstructed from Tables 1 and 2 of the assignment)
+```{r profiles-flight}
+#(reconstructed from Tables 1 and 2 of the assignment)
 prof_fl <- tibble(
   profile = c("F1: early short-haul, calm","F2: evening long-haul, poor weather","F3: midday medium-haul, hot"),
   origin = factor(c("LGA","EWR","JFK"), levels = c("EWR","JFK","LGA")),
@@ -145,7 +143,9 @@ prof_fl <- tibble(
   seats = c(150, 180, 200), plane_age = c(8, 15, 12),
   month_f = factor(c(nearest_month(4), nearest_month(12), nearest_month(7)), levels = as.character(my_months)))
 knitr::kable(prof_fl, caption = "Your personal flight profiles")
+```
 
+```{r profiles-day}
 prof_day <- tibble(
   profile = c("D1: calm clear weekday","D2: stormy weekday","D3: snowy weekend"),
   origin = factor(c("LGA","JFK","EWR"), levels = levels(daily$origin)),
@@ -156,7 +156,7 @@ prof_day <- tibble(
 knitr::kable(prof_day, caption = "Your personal daily profiles")
 ```
 
-```{r q1b-variables}
+```{r q1b-vars}
 var_tab <- tribble(
  ~Variable, ~Scale, ~Support, ~Role,
  "arr_delay","continuous (minutes)","real, negative = early","Response (Q2, Q9)",
@@ -179,7 +179,9 @@ var_tab <- tribble(
  "plane_age","continuous (years)",">= 0","Covariate",
  "date","date","-","Identifier / cluster")
 kable(var_tab, caption = "Table Q1.2: Variable classification")
+```
 
+```{r q1b-stats}
 rs <- function(x) tibble(n = length(x), mean = mean(x), var = var(x), skew = skew(x),
                          min = min(x), max = max(x), prop_zero = mean(x == 0))
 resp_stats <- bind_rows(arr_delay = rs(fl_clean$arr_delay), air_time = rs(fl_clean$air_time),
@@ -188,25 +190,27 @@ resp_stats <- bind_rows(arr_delay = rs(fl_clean$arr_delay), air_time = rs(fl_cle
 kable(resp_stats, digits = 3, caption = "Table Q1.3: Features of the six responses")
 ```
 
-```{r q1c-quality, fig.height=8, fig.cap="Figure Q1.0: Implausible hourly wind readings (my months)"}
+```{r q1c-wind, fig.cap="Figure Q1.0: Wind speed and gust plausibility", fig.height=7, fig.width=9}
 wx_all <- weather_u |> filter(month %in% my_months)
 max_wind <- max(wx_all$wind_speed, na.rm = TRUE)
 n_bad_wind <- sum(wx_all$wind_speed > 100 | wx_all$wind_speed < 0, na.rm = TRUE)
 
 pA <- ggplot(wx_all, aes(wind_speed)) + geom_histogram(bins = 60, fill = oi[1]) +
-  scale_y_log10() + geom_vline(xintercept = 100, linetype = 2, colour = oi[6]) +
+  scale_y_continuous(trans = scales::pseudo_log_trans(), breaks = c(0, 10, 100, 1000)) + geom_vline(xintercept = 100, linetype = 2, colour = oi[6]) +
   annotate("text", x = 100, y = 10, label = "rule: > 100 mph = implausible", hjust = -0.05, colour = oi[6]) +
-  labs(title = "A: hourly wind speed on a log count scale", x = "Wind speed (mph)", y = "Hours (log10)")
+  labs(title = "A: hourly wind speed on a log count scale", x = "Wind speed (mph)", y = "Hours (pseudo-log scale)")
 pB <- ggplot(wx_all, aes(wind_speed, wind_gust)) + geom_point(alpha = .15, colour = oi[1]) +
   geom_abline(slope = 1, intercept = 0, linetype = 2) +
   coord_cartesian(xlim = c(0, 60), ylim = c(0, 80)) +
   labs(title = "B: gust vs sustained wind (zoomed)", x = "Wind speed (mph)", y = "Wind gust (mph)")
-(pA / pB) + plot_annotation(title = "A few physically impossible wind readings sit far from the bulk",
-  subtitle = "Gusts should exceed sustained wind; outliers break this pattern",
+(pA / pB) + plot_annotation(title = if (n_bad_wind == 0) paste0("No wind reading breaks the 0-100 mph rule (maximum ", fx(max_wind, 1), " mph)") else paste(n_bad_wind, "wind readings are physically implausible"),
+  subtitle = "Dashed lines: 100 mph rule (A) and gust = sustained wind (B)",
   caption = paste0("Data: hourly weather, 3 airports, my months, n = ", nrow(wx_all)))
 ```
 
-```{r q1c-missing, fig.cap="Figure Q1.0b: Missing aircraft information by origin and month"}
+*Reading:* hourly wind stays at or below `r fx(max_wind, 1)` mph, and gusts sit above sustained wind, so the sensor values used here look physically credible.
+
+```{r q1c-missing, fig.cap="Figure Q1.0b: Missing aircraft information by origin and month", fig.height=5, fig.width=9}
 mis <- fl_raw |> filter(!is.na(arr_delay), !is.na(air_time)) |>
   mutate(origin = factor(origin), month_f = factor(month, levels = my_months),
          miss_seats = is.na(seats), miss_age = is.na(plane_age), miss_any = miss_seats | miss_age)
@@ -231,7 +235,9 @@ ggplot(mis_cell, aes(month_f, p, colour = origin)) +
        caption = paste0("Data: completed flights in my months, n = ", nrow(mis)))
 ```
 
-```{r q1d-fig1, fig.width=10, fig.cap="Figure Q1.1: Distribution of arrival delay (histogram and ECDF)"}
+*Reading:* missing aircraft details depend mainly on the departure airport, so dropping these flights changes the airport mix of the sample.
+
+```{r q1d-delay, fig.cap="Figure Q1.1: Distribution of arrival delay (histogram and ECDF)", fig.height=5, fig.width=9}
 x <- fl_clean$arr_delay; nn <- length(x)
 mu <- mean(x); md <- median(x); se_mu <- sd(x)/sqrt(nn)
 p1 <- ggplot(tibble(x), aes(x)) + geom_histogram(binwidth = 5, fill = oi[1], alpha = .85) +
@@ -240,7 +246,8 @@ p1 <- ggplot(tibble(x), aes(x)) + geom_histogram(binwidth = 5, fill = oi[1], alp
            label = sprintf("mean = %.1f (95%% CI +/- %.2f)\nmedian = %.1f\nthreshold = 15 min", mu, 1.96*se_mu, md)) +
   coord_cartesian(xlim = c(-60, 180)) + labs(title = "A: histogram", x = "Arrival delay (minutes)", y = "Flights")
 xs <- seq(-60, 180, 1); epsd <- sqrt(log(2/.05)/(2*nn))
-ec <- tibble(x = xs, F = ecdf(x)(xs)) |> mutate(lo = pmax(F - epsd, 0), hi = pmin(F + epsd, 1))
+Fn <- ecdf(x)   # built from the data BEFORE tibble() creates a column called x
+ec <- tibble(x = xs, F = Fn(xs)) |> mutate(lo = pmax(F - epsd, 0), hi = pmin(F + epsd, 1))
 p2 <- ggplot(ec, aes(x, F)) + geom_ribbon(aes(ymin = lo, ymax = hi), alpha = .3, fill = oi[1]) +
   geom_line(colour = oi[1]) + geom_vline(xintercept = c(mu, md, 15), linetype = c(2, 3, 1)) +
   annotate("text", x = 18, y = .1, hjust = 0, size = 3.2,
@@ -251,7 +258,9 @@ p2 <- ggplot(ec, aes(x, F)) + geom_ribbon(aes(ymin = lo, ymax = hi), alpha = .3,
   caption = paste0("Data: fl_clean, n = ", nn, ". Axis truncated to [-60, 180]."))
 ```
 
-```{r q1d-fig2, fig.cap="Figure Q1.2: Arrival delay by scheduled hour and origin (median and IQR)"}
+*Reading:* about `r percent(Fn(14.999), 1)` of flights arrive less than 15 minutes late, but the long right tail holds the disruptive delays that cost extra fuel and re-planning.
+
+```{r q1d-hour, fig.cap="Figure Q1.2: Arrival delay by scheduled hour and origin (median and IQR)", fig.height=5, fig.width=9}
 med_ci <- function(v){ v <- sort(v); n <- length(v); l <- max(qbinom(.025, n, .5), 1); u <- min(n - l + 1, n)
   tibble(lo = v[l], hi = v[u]) }
 q12 <- fl_clean |> group_by(origin, sched_hour) |>
@@ -268,7 +277,9 @@ ggplot(q12, aes(sched_hour, med, colour = origin, fill = origin)) +
        caption = paste0("Data: fl_clean, n = ", nrow(fl_clean), ". Binned summaries avoid over-plotting."))
 ```
 
-```{r q1d-fig3, fig.width=10, fig.height=7, fig.cap="Figure Q1.3: Distributions of air_time, delay_pos, n_delay15 and n_cancel"}
+*Reading:* typical delay and its spread both grow from morning to evening, which is consistent with delays carrying over between aircraft rotations.
+
+```{r q1d-panel, fig.cap="Figure Q1.3: Distributions of air_time, delay_pos, n_delay15 and n_cancel", fig.height=7, fig.width=9}
 dist_panel <- function(x, xl, title, bins = 40, fill = oi[1]){
   m <- mean(x); v <- var(x); s <- skew(x); se <- sd(x)/sqrt(length(x))
   ggplot(tibble(x = x), aes(x)) + geom_histogram(bins = bins, fill = fill, alpha = .85) +
@@ -286,43 +297,53 @@ dist_panel <- function(x, xl, title, bins = 40, fill = oi[1]){
     caption = paste0("Flight variables: fl_clean (n = ", nrow(fl_clean), "); daily counts: n = ", nrow(daily), " origin-days"))
 ```
 
-```{r q1d-fig4, fig.height=7, fig.cap="Figure Q1.4: Daily cancellations by airport, five largest days labelled"}
+*Reading:* most flights and days are ordinary, while a minority of long delays and heavy-cancellation days drive the variance operators must plan for.
+
+```{r q1d-cancel, fig.cap="Figure Q1.4: Daily cancellations by airport, five largest days labelled", fig.height=6, fig.width=9}
 top5 <- daily |> slice_max(n_cancel, n = 5, with_ties = FALSE)
 ggplot(daily, aes(date, n_cancel, fill = origin)) + geom_col(width = 1) +
   geom_text(data = top5, aes(label = format(date, "%d %b")), vjust = -0.4, size = 3, colour = "black") +
   facet_wrap(~origin, ncol = 1) + scale_fill_viridis_d(end = .85) +
   expand_limits(y = max(daily$n_cancel) * 1.1) +
-  labs(title = "A handful of storm days account for most cancellations",
+  labs(title = "The worst cancellation days stand far above a typical day",
        subtitle = "Five largest origin-days across airports are labelled",
        x = "Date", y = "Cancelled flights per day", fill = "Origin",
        caption = paste0("Data: daily, n = ", nrow(daily), " origin-days (gaps = months not in my sample)"))
+```
+
+```{r q1d-weather}
 drv <- top5 |> summarise(across(c(med_wind, min_visib, tot_precip, mean_temp),
         ~ mean((.x - mean(daily[[cur_column()]])) / sd(daily[[cur_column()]]))))
 drv_name <- names(drv)[which.max(abs(unlist(drv)))]
 kable(drv, digits = 2, caption = "Mean z-score of weather on the five worst days")
+kable(top5 |> select(origin, date, n_cancel, med_wind, min_visib, tot_precip, mean_temp), digits = 2,
+      caption = "Weather on the five worst cancellation days")
 ```
+
+*Reading:* cancellations arrive in bursts; the five worst origin-days fall on `r paste(format(sort(unique(top5$date)), "%d %b"), collapse = ", ")`.
 
 ## Written answers for Q1
 
-**(a) Decisions.**
+**(a) Decisions.** *Cancelled and diverted flights:* (i) removed; (ii) `r flow$n[1] - flow$n[3]` rows (`r fx(100*(flow$n[1] - flow$n[3])/flow$n[1])`%) lack an arrival record, so `arr_delay` and `air_time` do not exist; (iii) rejected: giving them a large delay, because cancellation is a different process (Q6).
 
-- *Cancelled and diverted flights:* (i) removed. (ii) `r flow$n[1]-flow$n[3]` rows (`r fx(100*(flow$n[1]-flow$n[3])/flow$n[1])`%) have no arrival record, so arr_delay and air_time do not exist. (iii) Rejected: setting their delay to a large value, because cancellation is a different process, modelled in Q6.
-- *Weather:* `wind_ok` is wind speed set to NA outside [0, 100] mph. The maximum raw reading is `r fx(max_wind,1)` mph, and `r n_bad_wind` readings break the rule. Step 4 removes `r flow$lost[5]` rows. Alternative rejected: imputing from neighbouring hours, which hides a sensor fault.
-- *Aircraft information:* step 5 removes `r flow$lost[6]` rows (`r fx(flow$pct_step[6])`% of the rows at that stage). The contract forbids NA in seats and plane_age, so complete-case is forced. The alternative, mean imputation with a missing flag, was rejected because it adds an artificial level.
-- Final clean sample: `r nrow(fl_clean)` flights (`r fx(flow$pct_raw_kept[nrow(flow)])`% of raw).
+*Weather:* (i) `wind_ok` is wind speed, set to NA outside [0, 100] mph; (ii) the maximum raw reading is `r fx(max_wind, 1)` mph and `r n_bad_wind` readings break the rule, and step 4 removes `r flow$lost[5]` rows; (iii) rejected: imputing from neighbouring hours, which hides missing measurements.
 
-**(b)** Responses and starting distributions, with the data feature that can contradict each:
+*Aircraft information:* (i) complete case; (ii) step 5 removes `r flow$lost[6]` rows (`r fx(flow$pct_step[6])`% at that stage) and the data contract forbids NA; (iii) rejected: mean imputation with a missing flag, which invents aircraft values.
 
-- arr_delay: Normal. Skewness is `r fx(resp_stats$skew[1])`, so it is right-skewed.
-- air_time: Gamma / log-normal. It is positive and spreads with distance, but it is nearly deterministic given distance.
-- late15: Bernoulli. Prevalence is `r fx(resp_stats$mean[3])`, and same-day flights are dependent.
-- n_delay15: Poisson. The variance-to-mean ratio is `r fx(resp_stats$var[5]/resp_stats$mean[5])`, so it is overdispersed.
-- n_cancel: Poisson / NB. The ratio is `r fx(resp_stats$var[6]/resp_stats$mean[6])` and the proportion of zeros is `r fx(resp_stats$prop_zero[6])`.
-- delay_pos: Gamma / log-normal. It is truncated at 0 and conditional on being late.
+Final clean sample: `r nrow(fl_clean)` flights (`r fx(flow$pct_raw_kept[6])`% of raw).
 
-**(c)** (i) wind_ok rule: wind_speed kept only in [0, 100] mph, otherwise set to NA. Sustained wind at sea level far above 100 mph is not physically plausible, and a gust is never below the sustained speed. (ii) `r fx(100*mis_summary$either)`% of completed flights lack seats or plane_age. Origin vs missingness gives chi-square p = `r signif(chi_o$p.value,3)` (Cramér's V = `r fx(V_o,3)`). Month vs missingness gives p = `r signif(chi_m$p.value,3)` (V = `r fx(V_m,3)`). Missingness is therefore not completely at random, and a complete-case analysis under-represents some airports and months. Mean arrival delay is `r fx(delay_by_miss$mean_delay[2])` min for missing vs `r fx(delay_by_miss$mean_delay[1])` min for observed. (iii) A median is robust to single-sensor spikes (breakdown point 50%), whereas one extreme reading would dominate a daily mean.
+**(b) Starting distributions and what could contradict each.**
 
-**(d)** Mean delay `r fx(mu)` min vs median `r fx(md)` min shows right skew. The worst cancellation days are driven by `r drv_name` (see the z-score table; low visibility with precipitation and low temperature indicates snow).
+- `arr_delay`: Normal; contradicted by skewness `r fx(skew(fl_clean$arr_delay))`.
+- `air_time`: Gamma or log-normal (positive, spread grows with distance); contradicted by its near-deterministic, multi-peaked dependence on distance.
+- `late15`: Bernoulli (prevalence `r fx(mean(fl_clean$late15))`); same-day flights are not independent.
+- `n_delay15`: Poisson; contradicted by a variance-to-mean ratio of `r fx(var(daily$n_delay15)/mean(daily$n_delay15))`.
+- `n_cancel`: Poisson or negative binomial; ratio `r fx(var(daily$n_cancel)/mean(daily$n_cancel))`, proportion of zeros `r fx(mean(daily$n_cancel == 0))`.
+- `delay_pos`: Gamma or log-normal; it is positive only and conditional on being late, with skewness `r fx(skew(na.omit(fl_clean$delay_pos)))`.
+
+**(c)** (i) The rule keeps wind speed in [0, 100] mph, because sustained surface wind beyond that is not credible here. (ii) `r fx(100*mis_summary$either)`% of completed flights lack `seats` or `plane_age`. Missingness is related to origin (chi-square p `r fp(chi_o$p.value)`, Cramér's V = `r fx(V_o, 3)`) and to month (p `r fp(chi_m$p.value)`, V = `r fx(V_m, 3)`), so it is not completely at random: complete-case analysis under-represents some airports. Mean arrival delay is `r fx(delay_by_miss$mean_delay[delay_by_miss$miss_any])` min for flights with missing information and `r fx(delay_by_miss$mean_delay[!delay_by_miss$miss_any])` min otherwise. (iii) The median is robust to single-sensor spikes, whereas one extreme reading can move a daily mean.
+
+**(d)** Mean delay `r fx(mean(fl_clean$arr_delay))` min against median `r fx(median(fl_clean$arr_delay))` min shows right skew. On the five worst cancellation days the weather variable furthest from normal is `r drv_name` (mean z-score `r fx(drv[[drv_name]])`), so poor visibility is the common condition. These days fall in different seasons, so they are not all snow events; the data do not record storm type.
 
 # Q2. Ordinary least squares: arrival delay
 
