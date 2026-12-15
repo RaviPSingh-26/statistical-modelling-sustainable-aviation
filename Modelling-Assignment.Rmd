@@ -682,12 +682,15 @@ u4 <- c(dist100 = 1, wind_ok = 5, visib = 1, precip = 0.1, temp = 10, seats = 50
 cf4 <- coef(m4); s4 <- ifelse(names(cf4) %in% names(u4), u4[names(cf4)], 1)
 or_tab <- tibble(term = names(cf4), increment = s4, OR = exp(cf4*s4), lo = exp(ci4[,1]*s4), hi = exp(ci4[,2]*s4))
 kable(or_tab, digits = 3, caption = "Table Q4.1: Odds ratios per stated increment (profile-likelihood 95% CI)")
+```
+
+```{r q4a-p0}
 p0 <- mean(fl_train$late15); p1_or12 <- 1.2*p0/(1 - p0 + 1.2*p0)
 ```
 
-**Q4(a).** dep_delay is excluded because it is only known after pushback and is a consequence of the same weather and congestion, so it would leak the outcome. Per +5 mph wind the odds of a late arrival are multiplied by `r fx(or_tab$OR[or_tab$term=="wind_ok"],3)` (CI `r fx(or_tab$lo[or_tab$term=="wind_ok"],3)` to `r fx(or_tab$hi[or_tab$term=="wind_ok"],3)`); per +1 mile of visibility by `r fx(or_tab$OR[or_tab$term=="visib"],3)`. An odds ratio of 1.2 multiplies the odds, not the probability. At baseline prevalence `r fx(p0,3)`, an OR of 1.2 moves the probability to `r fx(p1_or12,3)`, a relative increase of `r fx(100*(p1_or12/p0 - 1),1)`% and `r fx(100*(p1_or12 - p0),2)` percentage points, not 20%.
+**Q4(a).** `dep_delay` is excluded because it is known only after pushback and would leak the outcome. Per +5 mph wind the odds of a late arrival are multiplied by `r fx(or_tab$OR[or_tab$term == "wind_ok"], 3)` (CI `r fx(or_tab$lo[or_tab$term == "wind_ok"], 3)` to `r fx(or_tab$hi[or_tab$term == "wind_ok"], 3)`); per +1 mile of visibility by `r fx(or_tab$OR[or_tab$term == "visib"], 3)`. An odds ratio of 1.2 multiplies the odds, not the probability: from the baseline `r fx(p0, 3)` it gives `r fx(p1_or12, 3)`, a relative rise of `r fx(100*(p1_or12/p0 - 1), 1)`% rather than 20%.
 
-```{r q4b-performance, fig.width=10, fig.cap="Figure Q4.1: ROC curve with bootstrap band (A) and calibration plot (B) on the test set"}
+```{r q4b-perf, fig.cap="Figure Q4.1: ROC curve with bootstrap band (A) and calibration plot (B) on the test set", fig.height=5, fig.width=9}
 p_te <- predict(m4, fl_test, type = "response"); y <- fl_test$late15
 roc_obj <- pROC::roc(y, p_te, levels = c(0, 1), direction = "<", quiet = TRUE)
 set.seed(pid)
@@ -706,12 +709,17 @@ pb <- ggplot(cal, aes(pbar, obs)) + geom_abline(linetype = 2) + geom_errorbar(ae
   geom_point(colour = oi[1], size = 2) + labs(title = "B: calibration, 10 equal-count bins", x = "Mean predicted probability", y = "Observed proportion late")
 (pa | pb) + plot_annotation(title = "The model ranks flights moderately well and is reasonably calibrated",
   subtitle = "Bars: exact binomial 95% intervals", caption = paste0("Data: fl_test, n = ", nrow(fl_test)))
+```
+
+*Reading:* the model can separate riskier from safer departures only moderately, though its stated probabilities broadly match how often flights are late.
+
+```{r q4b-brier}
 brier <- mean((p_te - y)^2); brier0 <- mean((mean(fl_train$late15) - y)^2); skill <- 1 - brier/brier0
 ```
 
-**Q4(b).** Test AUC = `r fx(auc(roc_obj),3)` (95% bootstrap CI `r fx(auc_ci[1],3)` to `r fx(auc_ci[3],3)`). The Brier score is `r fx(brier,4)` vs `r fx(brier0,4)` for the always-train-prevalence model, a skill score of `r fx(skill,3)`. AUC measures only ranking (the probability that a random late flight scores higher than a random on-time flight). It says nothing about whether the probabilities are right: a model can have a high AUC and be badly calibrated, which is why panel B and the Brier score are reported. The bootstrap resamples flights, so the CI ignores same-day clustering and is slightly optimistic.
+**Q4(b).** Test AUC = `r fx(auc(roc_obj), 3)` (95% bootstrap CI `r fx(auc_ci[1], 3)` to `r fx(auc_ci[3], 3)`). The Brier score is `r fx(brier, 4)` against `r fx(brier0, 4)` for always predicting the training prevalence, a skill score of `r fx(skill, 3)`. AUC measures ranking only; it says nothing about whether the probabilities are correct, which is why the calibration plot and Brier score are also reported. The bootstrap resamples flights and ignores same-day clustering, so the interval is somewhat optimistic.
 
-```{r q4c-profiles}
+```{r q4c-pred}
 V4 <- sandwich::vcovCL(m4, cluster = fl_train$date)
 tt4 <- delete.response(terms(m4)); X4 <- model.matrix(tt4, model.frame(tt4, prof_fl, xlev = m4$xlevels))
 eta <- drop(X4 %*% coef(m4)); se4 <- sqrt(rowSums((X4 %*% V4) * X4))
@@ -719,13 +727,21 @@ pred4 <- tibble(profile = prof_fl$profile, p = plogis(eta), lo = plogis(eta - 1.
 kable(pred4, digits = 3, caption = "Table Q4.2: P(late arrival) with 95% CI (link scale, cluster-robust)")
 ```
 
-```{r q4d-classify, fig.cap="Figure Q4.3: Threshold against expected cost per flight (test set), derived threshold annotated"}
+**Q4(c).** Predicted probability of late arrival: F1 `r fx(pred4$p[1], 3)` (`r fx(pred4$lo[1], 3)` to `r fx(pred4$hi[1], 3)`), F2 `r fx(pred4$p[2], 3)` (`r fx(pred4$lo[2], 3)` to `r fx(pred4$hi[2], 3)`), F3 `r fx(pred4$p[3], 3)` (`r fx(pred4$lo[3], 3)` to `r fx(pred4$hi[3], 3)`).
+
+```{r q4d-cm50}
 cm <- function(p, y, thr){ pr <- as.integer(p > thr)
   tb <- table(Predicted = factor(pr, 0:1), Actual = factor(y, 0:1))
   list(tb = tb, sens = tb[2,2]/sum(tb[,2]), spec = tb[1,1]/sum(tb[,1]), ppv = tb[2,2]/max(sum(tb[2,]), 1)) }
 cm50 <- cm(p_te, y, .5); kable(cm50$tb, caption = "Confusion matrix at threshold 0.5")
-cFN <- 4; cFP <- 1; thr_opt <- cFP/(cFP + cFN)           # edit cFN and justify it in the text
+```
+
+```{r q4d-cmopt}
+cFN <- 4; cFP <- 1; thr_opt <- cFP/(cFP + cFN)           # cost ratio justified in Q4(d)
 cmo <- cm(p_te, y, thr_opt); kable(cmo$tb, caption = paste("Confusion matrix at threshold", thr_opt))
+```
+
+```{r q4d-cost, fig.cap="Figure Q4.3: Threshold against expected cost per flight (test set)", fig.height=5, fig.width=9}
 thr_grid <- seq(.02, .8, .01); day_id <- fl_test$date
 FPm <- sapply(thr_grid, \(t) tapply((p_te > t) & y == 0, day_id, sum))
 FNm <- sapply(thr_grid, \(t) tapply((p_te <= t) & y == 1, day_id, sum))
@@ -743,7 +759,9 @@ ggplot(cdf, aes(thr, cost)) + geom_ribbon(aes(ymin = lo, ymax = hi), alpha = .3,
        caption = paste0("Data: fl_test, n = ", nrow(fl_test)))
 ```
 
-**Q4(d).** At 0.5 the sensitivity is `r fx(cm50$sens,3)` and the specificity is `r fx(cm50$spec,3)`. Prevalence is only `r fx(p0,3)`, so very few flights get a predicted probability above 0.5 even if the model is good. I set cFN = `r cFN` because a missed late flight (missed connections, re-booking, holding fuel) is costlier than a false alarm (an extra buffer). Predict late whenever p·cFN > (1−p)·cFP, i.e. p > cFP/(cFP+cFN) = `r fx(thr_opt,2)`. At that threshold the sensitivity is `r fx(cmo$sens,3)` and the specificity is `r fx(cmo$spec,3)`. The empirical cost minimum is at `r fx(thr_emp,2)`. I would give downstream users probabilities, not labels, because each user has different costs and can set their own threshold, whereas a label bakes in one cost assumption and discards information.
+*Reading:* when a missed late flight is much costlier than a false alarm, an operations team should act on far lower probabilities than 50%.
+
+**Q4(d).** (i) At 0.5 sensitivity is `r fx(cm50$sens, 3)` and specificity `r fx(cm50$spec, 3)`: prevalence is only `r fx(mean(y), 3)`, so few flights get a probability above 0.5. (ii) **Decision:** threshold `r fx(thr_opt)`. I set c_FN = `r cFN` times c_FP because a missed late flight (missed connections, rebooking, holding fuel) is costlier than an unnecessary buffer; this ratio is a judgement, not an estimate. The threshold is c_FP/(c_FP + c_FN), giving sensitivity `r fx(cmo$sens, 3)` and specificity `r fx(cmo$spec, 3)`; the test-set cost minimum is at `r fx(thr_emp)`. Rejected: keeping 0.5, which assumes equal costs, and tuning the threshold to the test-set minimum, which would use the validation data for fitting. (iii) I would hand over probabilities, because users have different costs and a label discards information.
 
 # Q5. Count regression: delayed departures per origin-day
 
