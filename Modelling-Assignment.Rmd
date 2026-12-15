@@ -1299,6 +1299,6 @@ I **did** use an AI tool: Claude (Anthropic). I used it to structure the R Markd
 
 # Reproducibility
 
-```{r reproducibility}
+```{r session}
 sessionInfo()
 ```
