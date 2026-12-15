@@ -765,7 +765,7 @@ ggplot(cdf, aes(thr, cost)) + geom_ribbon(aes(ymin = lo, ymax = hi), alpha = .3,
 
 # Q5. Count regression: delayed departures per origin-day
 
-```{r q5a-poisson}
+```{r q5a-pois}
 f5 <- n_delay15 ~ origin + weekend + month_f + med_wind + min_visib + tot_precip + mean_temp + offset(log(n_sched))
 m5p <- glm(f5, poisson, daily); ci5 <- confint(m5p)
 sc5 <- c(med_wind = 5, min_visib = -1, tot_precip = 0.1)
@@ -775,18 +775,35 @@ rr <- tibble(term = idx, scale = sc5, RR = exp(cf5[idx]*sc5),
 kable(rr, digits = 3, caption = "Table Q5.1: Rate ratios (5 mph wind, 1 mile LESS visibility, 0.1 inch precip)")
 ```
 
-```{r q5b-dispersion, fig.height=5, fig.cap="Figure Q5.1: DHARMa residual diagnostics for the Poisson model"}
+```{r q5b-disp}
 phi <- sum(resid(m5p, type = "pearson")^2) / df.residual(m5p)
 sim5p <- DHARMa::simulateResiduals(m5p, n = 1000, seed = pid)
 dtest <- DHARMa::testDispersion(sim5p, plot = FALSE)
 m5nb <- MASS::glm.nb(f5, daily)
 lr <- 2*(as.numeric(logLik(m5nb)) - as.numeric(logLik(m5p))); p_lr <- 0.5*pchisq(lr, 1, lower.tail = FALSE)
-plot(sim5p)
 ```
 
-**Q5(a)(b).** The offset is needed because the number of delayed departures scales with the number of scheduled departures, and it makes the coefficients rate ratios. Per +5 mph wind the delay rate changes by a factor of `r fx(rr$RR[1],3)` (CI `r fx(rr$lo[1],3)` to `r fx(rr$hi[1],3)`); per 1 mile less visibility by `r fx(rr$RR[2],3)` (CI `r fx(rr$lo[2],3)` to `r fx(rr$hi[2],3)`); per +0.1 inch precipitation by `r fx(rr$RR[3],3)` (CI `r fx(rr$lo[3],3)` to `r fx(rr$hi[3],3)`). Dispersion: Pearson φ̂ = `r fx(phi,2)`; DHARMa dispersion ratio `r fx(dtest$statistic,2)` (p = `r signif(dtest$p.value,3)`); LR statistic for NB vs Poisson = `r fx(lr,1)`, with boundary-corrected p = `r signif(p_lr,3)`. The null α = 0 sits on the edge of the parameter space (α ≥ 0), so the LR statistic is a 50:50 mixture of χ²₀ and χ²₁, and the naive χ²₁ p-value is halved. **Conclusion:** the Poisson equidispersion assumption is `r ifelse(p_lr < .05, "rejected", "not rejected")`.
+```{r q5b-dharma, fig.cap="Figure Q5.1: DHARMa residual diagnostics for the Poisson model", fig.height=5, fig.width=9}
+u <- sim5p$scaledResiduals; nu <- length(u)
+d_u <- tibble(exp = ppoints(nu), obs = sort(u), rank_pred = rank(sim5p$fittedPredictedResponse)/nu, res = u)
+g1 <- ggplot(d_u, aes(exp, obs)) +
+  geom_ribbon(aes(ymin = pmax(exp - 1.36/sqrt(nu), 0), ymax = pmin(exp + 1.36/sqrt(nu), 1)), fill = oi[5], alpha = .4) +
+  geom_abline(linetype = 2) + geom_point(size = .8, colour = oi[1]) +
+  labs(title = "A: uniform Q-Q", x = "Expected quantile", y = "Observed scaled residual")
+g2 <- ggplot(d_u, aes(rank_pred, res)) + geom_point(alpha = .35, colour = oi[1]) +
+  geom_smooth(method = "loess", formula = y ~ x, colour = oi[6], fill = oi[5]) +
+  geom_hline(yintercept = .5, linetype = 2) +
+  labs(title = "B: residual vs prediction", x = "Predicted value (rank scaled)", y = "Scaled residual")
+(g1 | g2) + plot_annotation(title = "Poisson residuals pile up at 0 and 1: the model is far too narrow",
+  subtitle = paste0("DHARMa simulated residuals; band = 95% Kolmogorov-Smirnov limits; dispersion ratio ", fx(dtest$statistic, 1)),
+  caption = paste0("Data: daily, n = ", nu, " origin-days"))
+```
 
-```{r q5c-rootogram, fig.height=8, fig.cap="Figure Q5.2: Hanging rootograms, Poisson (top) and negative binomial (bottom)"}
+*Reading:* real days swing much more widely in delayed departures than a Poisson model allows, so it would badly understate the chance of a very bad day.
+
+**Q5(a)(b).** The offset is needed because delayed departures scale with scheduled departures, and it makes the coefficients rate ratios. Per +5 mph wind the delay rate is multiplied by `r fx(rr$RR[1], 3)` (CI `r fx(rr$lo[1], 3)` to `r fx(rr$hi[1], 3)`), per 1 mile less visibility by `r fx(rr$RR[2], 3)` (`r fx(rr$lo[2], 3)` to `r fx(rr$hi[2], 3)`), and per +0.1 inch of precipitation by `r fx(rr$RR[3], 3)` (`r fx(rr$lo[3], 3)` to `r fx(rr$hi[3], 3)`). Dispersion: Pearson φ̂ = `r fx(phi)`; DHARMa dispersion ratio `r fx(dtest$statistic)` (p `r fp(dtest$p.value)`); likelihood-ratio statistic `r fx(lr, 1)` with halved p `r fp(p_lr)`. The p-value is halved because α = 0 lies on the boundary of the parameter space, so the null distribution is a 50:50 mixture of χ²₀ and χ²₁. **Conclusion:** equidispersion is rejected.
+
+```{r q5c-root, fig.cap="Figure Q5.2: Hanging rootograms, Poisson and negative binomial", fig.height=7, fig.width=9}
 root_df <- function(y, pmf, kmax = max(y), bw = 1){
   ks <- 0:kmax; E <- sapply(ks, \(k) sum(pmf(k)))
   tibble(k = ks, obs = as.numeric(table(factor(y, levels = ks))), exp = E) |>
@@ -803,19 +820,29 @@ ggplot(rd, aes(k)) + geom_rect(aes(xmin = k - .45, xmax = k + .45, ymin = sqrt(e
        x = "Delayed departures per origin-day (k)", y = "sqrt(frequency)", caption = paste0("Data: daily, n = ", nrow(daily)))
 ```
 
-**Q5(c).** Bars hanging below zero mean the model underpredicts that count; above zero, overpredicts. Compare the two panels: the model whose bars stay within the dotted band is acceptable. AIC: Poisson `r fx(AIC(m5p),1)`, NB `r fx(AIC(m5nb),1)`.
+*Reading:* the negative binomial reproduces how often quiet and very disrupted days occur far better than the Poisson.
 
-```{r q5d-predict}
+```{r q5c-check}
+rd_chk <- rd |> mutate(gap = sqrt(exp) - sqrt(obs), out = abs(gap) > 0.98)
+root_sum <- rd_chk |> group_by(model) |>
+  summarise(share_out = mean(out), worst_k = k[which.max(abs(gap))], worst_gap = gap[which.max(abs(gap))], .groups = "drop")
+kable(root_sum, digits = 3, caption = "Table Q5.1b: Rootogram bars outside the +/- 0.98 band")
+rs_nb <- filter(root_sum, model == "Negative binomial"); rs_po <- filter(root_sum, model == "Poisson")
+rng_d <- daily |> summarise(across(c(med_wind, min_visib, tot_precip, mean_temp), list(min = min, max = max)))
+n_rare_snow <- sum(daily$min_visib <= 1 & daily$tot_precip >= 0.5)
+```
+
+```{r q5d-pred}
 sel5 <- if (AIC(m5nb) < AIC(m5p)) m5nb else m5p
 pr <- predict(sel5, prof_day, type = "link", se.fit = TRUE)
 pred5 <- tibble(profile = prof_day$profile, mu = exp(pr$fit), lo = exp(pr$fit - 1.96*pr$se.fit), hi = exp(pr$fit + 1.96*pr$se.fit),
                 rate100 = 100*mu/prof_day$n_sched, rate100_lo = 100*lo/prof_day$n_sched, rate100_hi = 100*hi/prof_day$n_sched)
 kable(pred5, digits = 2, caption = "Table Q5.2: Expected delayed departures and delay rate per 100 scheduled departures")
-rng_d <- daily |> summarise(across(c(med_wind, min_visib, tot_precip, mean_temp), list(min = min, max = max)))
-n_rare_snow <- sum(daily$min_visib <= 1 & daily$tot_precip >= 0.5)
 ```
 
-**Q5(d).** The selected model is `r ifelse(AIC(m5nb) < AIC(m5p), "negative binomial", "Poisson")` (lower AIC). Expected delay rates per 100 scheduled departures: D1 `r fx(pred5$rate100[1],1)`, D2 `r fx(pred5$rate100[2],1)`, D3 `r fx(pred5$rate100[3],1)`. Only `r n_rare_snow` origin-days in my data have visibility ≤ 1 mile and precipitation ≥ 0.5 inch, so the snowy profile D3 is weakly supported.
+**Q5(c).** The **negative binomial** rootogram is acceptable: `r percent(rs_nb$share_out, 0.1)` of its bars leave the band, against `r percent(rs_po$share_out, 0.1)` for the Poisson. The Poisson fails mainly at low counts, where there are more quiet days than it expects (bars below zero), and over-predicts parts of the middle range. The negative binomial's largest miss is at k = `r rs_nb$worst_k`, where it `r if (rs_nb$worst_gap < 0) "under-predicts" else "over-predicts"`. AIC: Poisson `r fx(AIC(m5p), 1)`, negative binomial `r fx(AIC(m5nb), 1)`.
+
+**Q5(d).** The selected model is the negative binomial (lower AIC). Expected delayed departures per 100 scheduled: D1 `r fx(pred5$rate100[1], 1)` (`r fx(pred5$rate100_lo[1], 1)` to `r fx(pred5$rate100_hi[1], 1)`), D2 `r fx(pred5$rate100[2], 1)` (`r fx(pred5$rate100_lo[2], 1)` to `r fx(pred5$rate100_hi[2], 1)`), D3 `r fx(pred5$rate100[3], 1)` (`r fx(pred5$rate100_lo[3], 1)` to `r fx(pred5$rate100_hi[3], 1)`). Only `r n_rare_snow` origin-days have visibility of at most 1 mile with at least 0.5 inch of precipitation, so D3 is weakly supported.
 
 # Q6. Highly skewed count: cancellations per origin-day
 
