@@ -1197,14 +1197,20 @@ sel <- list(
 sel_terms <- map(sel, \(m) attr(terms(m), "term.labels"))
 order_tab <- imap_dfr(sel, \(m, nm) tibble(path = nm, step = as.character(m$anova$Step), AIC_after = m$anova$AIC))
 kable(order_tab, digits = 1, caption = "Table Q9.1: Order in which terms entered / left")
+```
+
+```{r q9a-tab}
 sel_tab <- tibble(path = names(sel_terms), terms = sapply(sel_terms, paste, collapse = " + "))
 kable(sel_tab, caption = "Table Q9.1b: The four selected models")
+```
+
+```{r q9a-agree}
 agree <- c(AIC = setequal(sel_terms$fwd_AIC, sel_terms$bwd_AIC), BIC = setequal(sel_terms$fwd_BIC, sel_terms$bwd_BIC))
 ```
 
-**Q9(a) pool and reasons.** Pool (14 terms): sched_hour and sched_hour² (diurnal delay build-up, nonlinear), dist100 (longer flights can recover time), origin (airport-specific congestion), wind_ok, visib, precip, temp (weather), month_f (seasonality), seats and plane_age (aircraft and airline type proxies), wind_ok:visib (low visibility with strong wind compounds), origin:sched_hour (airport-specific diurnal profile), precip:visib (storms reduce both). Caveat: `step()` treats I(sched_hour^2) as a separate term, so hierarchy for the quadratic is not enforced. Forward and backward agree under AIC: `r agree["AIC"]`; under BIC: `r agree["BIC"]`.
+**Q9(a) Pool and reasons** (`r length(pool_terms)` terms): `sched_hour` and its square (daily build-up), `dist100` (longer flights can recover time), `origin` (airport congestion), `wind_ok`, `visib`, `precip`, `temp` (weather), `month_f` (season), `seats`, `plane_age` (aircraft type proxies), `wind_ok:visib` (wind with low visibility), `origin:sched_hour` (airport-specific daily profile) and `precip:visib` (storms). `step()` treats the squared term separately, so hierarchy is not enforced for it. Forward and backward agree under AIC: `r agree["AIC"]`; under BIC: `r agree["BIC"]`.
 
-```{r q9b-bootstrap, cache=TRUE, fig.cap="Figure Q9.1: Inclusion frequency of each term in day-block bootstrap backward selection (AIC and BIC)"}
+```{r q9b-bootstrap, fig.cap="Figure Q9.1: Inclusion frequency of each term in day-block bootstrap backward selection (AIC and BIC)", fig.height=6, fig.width=9}
 B <- 200                                   # set to 10 while testing, 200 for the final knit
 idx_by_day <- split(seq_len(nrow(fl_train)), as.character(fl_train$date)); day_names <- names(idx_by_day)
 set.seed(pid); inc <- vector("list", B)
@@ -1224,20 +1230,25 @@ ggplot(freq, aes(freq, reorder(term, freq), fill = crit)) + geom_col(position = 
   labs(title = "Only a few terms are selected consistently across day-block bootstrap samples",
        subtitle = paste0("Backward selection repeated on B = ", B, " resamples of whole days; dashed line = 80%"),
        x = "Inclusion frequency", y = NULL, fill = "Criterion", caption = paste0("Data: fl_train, n = ", n9, " flights, ", length(day_names), " days"))
+```
+
+*Reading:* airport, season and visibility are dependable signals of delay across resampled days, while several interactions come and go.
+
+```{r q9b-class}
 kable(freq |> select(term, crit, freq, class) |> pivot_wider(names_from = crit, values_from = c(freq, class)), digits = 2)
 ```
 
-**Q9(b).** Terms classified stable (≥ 80%), borderline (50-80%) or unstable (< 50%) are in the table above. Resampling whole days keeps same-day flights together, so the bootstrap reproduces the real dependence (ICC `r fx(icc,3)`, DEFF `r fx(deff,1)`). Resampling flights independently would treat the sample as `r nrow(fl_train)` independent observations when it is effectively about `r round(nrow(fl_train)/deff)`, making the selected terms look much more stable than they are.
+**Q9(b).** Terms are stable (at least 80%), borderline (50 to 80%) or unstable (below 50%), as tabulated. Whole days are resampled to keep same-day flights together (intra-day correlation `r fx(icc, 3)`, design effect `r fx(deff, 1)`). Resampling flights would treat `r nrow(fl_train)` flights as independent when the effective number is about `r round(nrow(fl_train)/deff)`, and so overstate stability.
 
-```{r q9c-final, fig.cap="Figure Q9.2: Out-of-sample calibration of the final model (test set)"}
-# Final model = terms stable under BIC + the diurnal terms (sched_hour, sched_hour^2), kept on interpretability and Model A grounds
+```{r q9c-final}
+# Final model = terms stable under BIC + the diurnal term sched_hour, kept on interpretability and Model A grounds
 stable_bic <- freq |> filter(crit == "BIC", freq >= .8) |> pull(term)
 mk_terms <- function(tt){
   mains <- unique(unlist(strsplit(grep(":", tt, value = TRUE), ":"))); tt <- union(mains, tt)
   if ("I(sched_hour^2)" %in% tt) tt <- union("sched_hour", tt)
   if (!length(tt)) "1" else tt }
 terms_stable <- mk_terms(stable_bic)
-final_terms  <- mk_terms(union(stable_bic, c("sched_hour", "I(sched_hour^2)")))
+final_terms  <- mk_terms(union(stable_bic, "sched_hour"))
 m9_stable <- lm(reformulate(terms_stable, "arr_delay"), fl_train)
 m9 <- lm(reformulate(final_terms, "arr_delay"), fl_train)
 base_mean <- mean(fl_train$arr_delay)
@@ -1246,6 +1257,9 @@ ev <- function(m){ p <- predict(m, fl_test); e <- fl_test$arr_delay - p
 perf <- bind_rows(Final = ev(m9), BIC_stable_only = ev(m9_stable), ModelA = ev(m_A),
   Null = c(RMSE = sqrt(mean((fl_test$arr_delay - base_mean)^2)), MAE = mean(abs(fl_test$arr_delay - base_mean)), R2_oos = 0), .id = "model")
 kable(perf, digits = 3, caption = "Table Q9.2: Test-set performance")
+```
+
+```{r q9c-calib, fig.cap="Figure Q9.2: Out-of-sample calibration of the final model (test set)", fig.height=6, fig.width=9}
 pi_te <- predict(m9, fl_test, interval = "prediction"); cover <- mean(fl_test$arr_delay >= pi_te[, "lwr"] & fl_test$arr_delay <= pi_te[, "upr"])
 q_emp <- quantile(resid(m9), c(.025, .975)); pe <- predict(m9, fl_test)
 cover_emp <- mean(fl_test$arr_delay >= pe + q_emp[1] & fl_test$arr_delay <= pe + q_emp[2])
@@ -1258,16 +1272,20 @@ ggplot(cal9, aes(pred, obs)) + geom_abline(linetype = 2) + geom_errorbar(aes(ymi
        caption = paste0("Data: fl_test, n = ", nrow(fl_test)))
 ```
 
-**Q9(c).** **Decision.** (i) Final terms: `r paste(final_terms, collapse = ", ")`. (ii) The terms stable under BIC (inclusion ≥ 80%) are `r paste(stable_bic, collapse = ", ")`; I added sched_hour and sched_hour² because their bootstrap inclusion is `r fx(freq$freq[freq$term=="sched_hour" & freq$crit=="AIC"],2)` (AIC) and `r fx(freq$freq[freq$term=="sched_hour" & freq$crit=="BIC"],2)` (BIC), the diurnal pattern is clear in Figure Q1.2, and Model A includes them. (iii) Rejected: the BIC-stable-only model (test RMSE `r fx(perf$RMSE[2],2)`) and the full AIC model, whose extra terms are unstable across resamples. Test RMSE of the final model is `r fx(perf$RMSE[1],2)` (Model A `r fx(perf$RMSE[3],2)`, null `r fx(perf$RMSE[4],2)`), MAE `r fx(perf$MAE[1],2)`, out-of-sample R² `r fx(perf$R2_oos[1],3)`. `r ifelse(perf$RMSE[1] < perf$RMSE[3], "The final model beats Model A on RMSE.", "Selection did not beat Model A on RMSE, so Model A is at least as good for prediction.")` Empirical coverage of the nominal 95% PI is `r fx(100*cover,1)`% (normal-theory) and `r fx(100*cover_emp,1)`% (empirical-quantile). In-sample p-values after stepwise search are optimistic because the same data chose the terms and then tested them. Terms are selected for looking significant, so the p-values ignore selection and their sampling distribution is not the textbook one.
+*Reading:* the model ranks average delay sensibly but predicts a narrow range, so it supports planning for groups of flights rather than single departures.
 
-```{r q9d-predict}
+**Q9(c) Decision.** (i) Final terms: `r paste(final_terms, collapse = ", ")`. (ii) These are the terms stable under BIC plus `sched_hour`, whose inclusion is `r fx(freq$freq[freq$term == "sched_hour" & freq$crit == "AIC"])` (AIC) and `r fx(freq$freq[freq$term == "sched_hour" & freq$crit == "BIC"])` (BIC) and whose pattern is clear in Figure Q1.2. (iii) Rejected: the BIC-stable-only model (test RMSE `r fx(perf$RMSE[2])`) and the full AIC selection, which includes unstable terms. Test performance: RMSE `r fx(perf$RMSE[1])` (Model A `r fx(perf$RMSE[3])`, null `r fx(perf$RMSE[4])`), MAE `r fx(perf$MAE[1])`, out-of-sample R² `r fx(perf$R2_oos[1], 3)`. The RMSE difference from Model A is `r fx(perf$RMSE[3] - perf$RMSE[1], 3)` min (positive favours the final model), which is small. Coverage of the nominal 95% interval is `r percent(cover, 0.1)` (Normal) and `r percent(cover_emp, 0.1)` (empirical). In-sample p-values after stepwise search are optimistic because the same data chose the terms and then tested them.
+
+```{r q9d-pred}
 p9 <- predict(m9, prof_fl, interval = "prediction")
 cmp9 <- tibble(profile = prof_fl$profile, final = p9[, "fit"], final_lo = p9[, "lwr"], final_hi = p9[, "upr"],
                A = pred_A$fit, A_lo = pred_A$pi_lo, A_hi = pred_A$pi_hi)
 kable(cmp9, digits = 1, caption = "Table Q9.3: Predictions (minutes) with 95% PI: final model vs Model A")
 ```
 
-**Q9(d) Predictions and limitations.** For F2 the final model predicts `r fx(cmp9$final[2],1)` min (95% PI `r fx(cmp9$final_lo[2],1)` to `r fx(cmp9$final_hi[2],1)`) against `r fx(cmp9$A[2],1)` min from Model A. The two models agree closely when they share the main weather and hour terms. **Limitations.** (1) The data are 2013 flights from three New York airports only, so conclusions may not transfer to other years or airports. (2) Weather is measured at the origin, not along the route or at the destination, where arrival delay is often created. (3) Same-day flights are dependent (ICC `r fx(icc,3)`) and delays propagate through airline networks and aircraft rotations, so cluster-robust SEs help but prediction intervals remain approximate. (4) delay_pos and any transformed or truncated model describe delay *given lateness*, and the transformed scale changes the interpretation to medians or multiplicative effects. (5) Selection-induced uncertainty: the chosen terms depend on the sample, so p-values and intervals are optimistic. **One concrete improvement:** add the previous leg's arrival delay (tail-number rotation) and destination weather as predictors, which would capture much of the network propagation currently left in the error term and support better fuel-aware scheduling.
+**Q9(d) Predictions and limitations.** Final model against Model A: F1 `r fx(cmp9$final[1], 1)` vs `r fx(cmp9$A[1], 1)` min, F2 `r fx(cmp9$final[2], 1)` vs `r fx(cmp9$A[2], 1)` min, F3 `r fx(cmp9$final[3], 1)` vs `r fx(cmp9$A[3], 1)` min; 95% prediction intervals are in Table Q9.3.
+
+**Limitations.** (1) Only 2013 and three New York airports, so results may not transfer. (2) Weather is measured at the origin, not along the route or at the destination. (3) Same-day flights are dependent and delays propagate through airline networks, so intervals remain approximate. (4) `delay_pos` and the transformed model describe delay *given lateness*, on a scale where predictions are medians unless retransformed. (5) Selection adds uncertainty, so p-values and intervals are optimistic. **One concrete improvement:** add the previous leg's arrival delay (by tail number) and destination weather, to capture delay propagation and support fuel-aware scheduling.
 
 # Overall conclusions
 
