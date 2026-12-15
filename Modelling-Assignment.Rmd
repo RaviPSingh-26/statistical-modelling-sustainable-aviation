@@ -846,7 +846,7 @@ kable(pred5, digits = 2, caption = "Table Q5.2: Expected delayed departures and 
 
 # Q6. Highly skewed count: cancellations per origin-day
 
-```{r q6a-distribution, fig.cap="Figure Q6.1: Frequency of daily cancellations on a log scale, with expected frequencies under Poisson and NB"}
+```{r q6a-freq, fig.cap="Figure Q6.1: Frequency of daily cancellations on a log scale, with expected frequencies", fig.height=5, fig.width=9}
 y6 <- daily$n_cancel; n6 <- length(y6)
 top1 <- sort(y6, decreasing = TRUE)[seq_len(ceiling(.01*n6))]; share_top1 <- sum(top1)/sum(y6)
 f6c <- n_cancel ~ origin + weekend + month_f + med_wind + min_visib + tot_precip + mean_temp + offset(log(n_sched))
@@ -868,8 +868,9 @@ ggplot(fq |> filter(obs > 0), aes(k, obs)) + geom_col(fill = oi[1], alpha = .6) 
        caption = paste0("Data: daily, n = ", n6))
 ```
 
+*Reading:* a normal day sees few cancellations, but the tail of days with dozens is what strands aircraft and passengers.
+
 ```{r q6b-fit}
-# count part | zero-inflation part, written out explicitly (NOT via update())
 f6z <- n_cancel ~ origin + weekend + month_f + med_wind + min_visib + tot_precip + mean_temp +
   offset(log(n_sched)) | min_visib + tot_precip + med_wind
 ctrl <- pscl::zeroinfl.control(EM = TRUE, maxit = 500)
@@ -881,9 +882,7 @@ models6 <- models6[!sapply(models6, is.null)]
 names(models6)
 ```
 
-**Q6(b).** Zero-inflation covariates: min_visib, tot_precip and med_wind. **Operational argument:** on clear, calm days an airport has no weather driver for cancelling, so the zero is structural ("no event could occur"), whereas on a stormy day a zero is just sampling luck. I use weather only (not origin or month) to avoid a second, weakly identified model. A hurdle model was considered and not used as the main model because it does not distinguish structural from sampling zeros.
-
-```{r q6c-compare, fig.height=9, fig.cap="Figure Q6.2: Hanging rootograms for the Poisson, NB, ZIP and ZINB models"}
+```{r q6c-compare}
 parts <- function(m){
   if (inherits(m, "zeroinfl")) list(mu = predict(m, type = "count"), pi = predict(m, type = "zero"), theta = if (m$dist == "negbin") m$theta else NA_real_)
   else if (inherits(m, "negbin")) list(mu = fitted(m), pi = 0, theta = m$theta) else list(mu = fitted(m), pi = 0, theta = NA_real_) }
@@ -900,7 +899,13 @@ tab6 <- tibble(model = names(models6), logLik = sapply(models6, \(m) as.numeric(
   dispersion_p = disp_p) |>
   mutate(dAIC = AIC - min(AIC), w_AIC = exp(-dAIC/2)/sum(exp(-dAIC/2)), dBIC = BIC - min(BIC))
 kable(tab6, digits = 3, caption = "Table Q6.1: Model comparison")
+```
+
+```{r q6c-vuong, results='hide'}
 vu <- tryCatch(pscl::vuong(m6p, m6zip), error = function(e) NULL)
+```
+
+```{r q6c-root, fig.cap="Figure Q6.2: Hanging rootograms for the Poisson, NB, ZIP and ZINB models", fig.height=8, fig.width=9}
 rd6 <- bind_rows(lapply(names(models6), \(nm) root_df(y6, pmf_of(models6[[nm]])) |> mutate(model = nm)))
 ggplot(rd6, aes(k)) + geom_rect(aes(xmin = k - .45, xmax = k + .45, ymin = sqrt(exp) - sqrt(obs), ymax = sqrt(exp)), fill = oi[1], alpha = .7) +
   geom_line(aes(y = sqrt(exp)), colour = oi[6]) + geom_hline(yintercept = 0) + geom_hline(yintercept = c(-1, 1)*0.98, linetype = 3) +
@@ -908,14 +913,21 @@ ggplot(rd6, aes(k)) + geom_rect(aes(xmin = k - .45, xmax = k + .45, ymin = sqrt(
   labs(title = "Count models differ mainly in the zero and low-count region",
        subtitle = "Hanging rootograms; dotted = approx. 95% band", x = "Cancellations per origin-day (k)", y = "sqrt(frequency)",
        caption = paste0("Data: daily, n = ", n6))
+```
+
+*Reading:* allowing for day-to-day variability (NB) matters much more than adding a separate process for cancellation-free days.
+
+```{r q6-final}
 final6 <- tab6$model[which.min(tab6$AIC)]; bic6 <- tab6$model[which.min(tab6$BIC)]
 ```
 
-**Q6(a)(c).** Mean `r fx(mean(y6))`, variance `r fx(var(y6))`, ratio `r fx(var(y6)/mean(y6),1)`, max `r max(y6)`, proportion of zeros `r fx(p0_obs,3)`. The worst 1% of origin-days account for `r fx(100*share_top1,1)`% of all cancellations. Expected proportion of zeros: Poisson `r fx(p0_pois,3)`, NB `r fx(p0_nb,3)`, observed `r fx(p0_obs,3)`. Compare these three numbers: a Poisson value far from the observed one, with NB much closer, shows heavy overdispersion rather than a separate excess-zero process.
+**Q6(a).** Mean `r fx(mean(y6))`, variance `r fx(var(y6))`, ratio `r fx(var(y6)/mean(y6), 1)`, maximum `r max(y6)`, proportion of zeros `r fx(p0_obs, 3)`. The worst 1% of origin-days hold `r fx(100*share_top1, 1)`% of all cancellations. Expected zero proportions are Poisson `r fx(p0_pois, 3)` and negative binomial `r fx(p0_nb, 3)`. The Poisson produces `r if (p0_pois < p0_obs) "too few" else "too many"` zeros, while the negative binomial `r if (p0_nb >= p0_obs) "already allows at least as many as observed, so there is no evidence of excess zeros beyond overdispersion" else "still falls short, which leaves room for zero inflation"`.
 
-**Decision.** (i) Final model: `r final6` (lowest AIC); BIC prefers `r bic6`. (ii) ΔAIC and Akaike weights are in Table Q6.1. (iii) Rejected: the other model classes, because they are worse on AIC or on the rootogram. If AIC and BIC disagree, it is because BIC's penalty (log n = `r fx(log(n6),2)` per parameter) punishes extra parameters more than AIC's 2. The ZIP model has a much lower log-likelihood than NB (`r fx(tab6$logLik[tab6$model=="ZIP"],1)` vs `r fx(tab6$logLik[tab6$model=="NB"],1)`), so the zero-inflation part alone does not capture the overdispersion. A naive χ² test of Poisson vs ZIP is invalid: ZIP reduces to Poisson only when the zero-inflation probability is 0, which is on the boundary of the parameter space, and the models are not regularly nested. Use AIC/BIC or the Vuong test, which has its own limitations.
+**Q6(b).** The zero-inflation part uses `min_visib`, `tot_precip` and `med_wind`. On calm, clear days there is no weather reason to cancel, so a zero may be structural; on stormy days a zero is more likely chance. Origin and month are left out to avoid a second, weakly identified model.
 
-```{r q6d-predict}
+**Q6(c) Decision.** (i) Final model: `r final6`. (ii) It has the lowest AIC (`r fx(min(tab6$AIC), 1)`, Akaike weight `r fx(max(tab6$w_AIC), 3)`); BIC selects `r bic6`, so the two criteria `r if (final6 == bic6) "agree" else "disagree"`. The ZINB raises the log-likelihood over NB by only `r fx(tab6$logLik[tab6$model == "ZINB"] - tab6$logLik[tab6$model == "NB"])` for `r tab6$k[tab6$model == "ZINB"] - tab6$k[tab6$model == "NB"]` extra parameters. (iii) Rejected: ZINB, because that gain does not repay its penalty (ΔAIC `r fx(tab6$dAIC[tab6$model == "ZINB"])`); Poisson and ZIP also fail the dispersion test. A BIC penalty of log n = `r fx(log(n6))` per parameter is harsher than AIC's 2. A naive χ² test of Poisson against ZIP is invalid because the zero-inflation probability under the null lies on the boundary of the parameter space.
+
+```{r q6d-pred}
 sim_mean_ci <- function(m, nd, B = 4000){
   set.seed(pid); zi <- inherits(m, "zeroinfl"); cf <- coef(m); V <- vcov(m)[names(cf), names(cf)]
   bs <- MASS::mvrnorm(B, cf, V); off <- log(nd$n_sched)
@@ -931,12 +943,18 @@ sim_mean_ci <- function(m, nd, B = 4000){
   tibble(est = est, lo = apply(sim, 1, quantile, .025), hi = apply(sim, 1, quantile, .975)) }
 pr_final <- sim_mean_ci(models6[[final6]], prof_day) |> mutate(profile = prof_day$profile, model = final6)
 pr_nb <- sim_mean_ci(m6nb, prof_day) |> mutate(profile = prof_day$profile, model = "NB")
-kable(bind_rows(pr_final, pr_nb) |> select(profile, model, est, lo, hi), digits = 2,
+kable((if (final6 == "NB") pr_final else bind_rows(pr_final, pr_nb)) |> select(profile, model, est, lo, hi), digits = 2,
       caption = "Table Q6.2: Expected cancellations (95% interval by simulation from the fitted coefficients, 4000 draws)")
-n_support <- sum(daily$min_visib <= prof_day$min_visib[3] + .5 & daily$tot_precip >= prof_day$tot_precip[3] - .3)
 ```
 
-**Q6(d).** Intervals come from simulating coefficients from their asymptotic multivariate normal distribution (not a day bootstrap). For D3 (snowy weekend, EWR) the expected cancellations are `r fx(pr_final$est[3],1)` (95% `r fx(pr_final$lo[3],1)` to `r fx(pr_final$hi[3],1)`) under `r final6`, versus `r fx(pr_nb$est[3],1)` under NB. A winter storm cancels flights early, and the aircraft and crews are then out of position the next day, which forces repositioning flights and re-routing of stranded passengers. Support check: only `r n_support` origin-days in my data have visibility and precipitation as extreme as D3, so D3 is weakly supported and its interval should be treated with caution. The covariate ranges for D1 and D2 can be checked against the observed ranges: wind `r fx(rng_d$med_wind_min,1)` to `r fx(rng_d$med_wind_max,1)` mph, visibility `r fx(rng_d$min_visib_min,1)` to `r fx(rng_d$min_visib_max,1)` miles, precipitation `r fx(rng_d$tot_precip_min,2)` to `r fx(rng_d$tot_precip_max,2)` inches.
+```{r q6d-support}
+# days (any airport) with weather close to each profile
+near <- function(i) with(prof_day[i, ], sum(abs(daily$min_visib - min_visib) <= 1 &
+  abs(daily$tot_precip - tot_precip) <= 0.3 & abs(daily$med_wind - med_wind) <= 4))
+n_near <- map_int(1:3, near)
+```
+
+**Q6(d).** Intervals come from simulating coefficients from their asymptotic multivariate normal distribution. The final model is `r final6`, so its predictions `r if (final6 == "NB") "are the plain negative binomial predictions" else "are shown next to the negative binomial ones"`. D1 `r fx(pr_final$est[1])` (`r fx(pr_final$lo[1])` to `r fx(pr_final$hi[1])`), D2 `r fx(pr_final$est[2])` (`r fx(pr_final$lo[2])` to `r fx(pr_final$hi[2])`), D3 `r fx(pr_final$est[3])` (`r fx(pr_final$lo[3])` to `r fx(pr_final$hi[3])`). For D3, a winter storm leaves aircraft and crews out of position the next day, forcing repositioning flights (extra emissions) and passenger re-routing. Support: the numbers of origin-days with weather close to D1, D2 and D3 are `r paste(n_near, collapse = ", ")`. A small count means the covariate combination is weakly supported and its interval should be read with caution.
 
 # Q7. Box-Cox transformation and model comparison
 
