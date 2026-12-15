@@ -958,7 +958,7 @@ n_near <- map_int(1:3, near)
 
 # Q7. Box-Cox transformation and model comparison
 
-```{r q7a-original, fig.width=10, fig.height=4, fig.cap="Figure Q7.1: Diagnostics for the original-scale model of delay_pos"}
+```{r q7a-diag, fig.cap="Figure Q7.1: Diagnostics for the original-scale model of delay_pos", fig.height=5, fig.width=9}
 gg_qq <- function(res, title){ r <- sort(scale(res)[,1]); n <- length(r); p <- ppoints(n); z <- qnorm(p)
   se <- sqrt(p*(1 - p)/n)/dnorm(z)
   ggplot(tibble(z, r, lo = z - 1.96*se, hi = z + 1.96*se), aes(z, r)) + geom_ribbon(aes(ymin = lo, ymax = hi), alpha = .3, fill = oi[1]) +
@@ -974,10 +974,15 @@ d7 <- fl_train |> filter(!is.na(delay_pos)); y7 <- d7$delay_pos; n7 <- length(y7
 f7 <- update(formula(m_A), delay_pos ~ .)
 m7 <- lm(f7, d7)
 diag_panel(m7, "Original-scale model: curved, fanning, heavy-tailed", paste0("Data: fl_train late arrivals, n = ", n7))
+```
+
+*Reading:* among late flights, the size of delay is very unevenly spread, so a model in raw minutes misjudges both mild and severe cases.
+
+```{r q7a-tests}
 bp7 <- lmtest::bptest(m7); sk7 <- skew(resid(m7))
 ```
 
-```{r q7b-boxcox, fig.cap="Figure Q7.2: Box-Cox profile log-likelihood with 95% confidence interval for lambda"}
+```{r q7b-boxcox, fig.cap="Figure Q7.2: Box-Cox profile log-likelihood with 95% confidence interval for lambda", fig.height=5, fig.width=9}
 bc <- MASS::boxcox(m7, lambda = seq(-1, 1, 0.001), plotit = FALSE)
 cut <- max(bc$y) - qchisq(.95, 1)/2; ok <- bc$y >= cut
 lam_hat <- bc$x[which.max(bc$y)]; lam_ci <- range(bc$x[ok])
@@ -988,7 +993,11 @@ ggplot(tibble(l = bc$x, ll = bc$y), aes(l, ll)) + geom_line(colour = oi[1]) +
   labs(title = "The data prefer a strong transformation, close to a log scale",
        subtitle = "Dashed horizontal line = 95% likelihood cut-off", x = expression(lambda), y = "Profile log-likelihood",
        caption = paste0("Data: fl_train late arrivals, n = ", n7))
+```
 
+*Reading:* lateness behaves multiplicatively: disruption stretches a delay by a factor more than it adds fixed minutes.
+
+```{r q7b-hand}
 gm <- exp(mean(log(y7))); Xm <- model.matrix(m7)
 rss_z <- function(l){ z <- if (abs(l) < 1e-10) gm*log(y7) else (y7^l - 1)/(l*gm^(l - 1)); sum(qr.resid(qr(Xm), z)^2) }
 hand <- function(l) -n7/2*log(rss_z(l))
@@ -996,21 +1005,22 @@ bc2 <- MASS::boxcox(m7, lambda = c(0, lam_hat), plotit = FALSE)
 chk <- tibble(lambda = c(0, lam_hat), boxcox_MASS = bc2$y, hand = c(hand(0), hand(lam_hat))) |>
   mutate(diff = boxcox_MASS - hand, n_log_gm = n7*log(gm))
 kable(chk, digits = 4, caption = "Table Q7.1: MASS vs hand computation; diff should be the same constant (= n log gm)")
+```
+
+```{r q7b-check}
 bc_tr <- function(y, l) if (abs(l) < 1e-8) log(y) else (y^l - 1)/l
-ll_full <- function(l){ w <- bc_tr(y7, l); mm <- lm(update(f7, w ~ .), mutate(d7, w = w))
+ll_full <- function(l){ mm <- lm(update(f7, w_bc ~ .), mutate(d7, w_bc = bc_tr(delay_pos, l)))
   as.numeric(logLik(mm)) + (l - 1)*sum(log(y7)) }
 chk2 <- tibble(lambda = c(0, lam_hat), full_loglik_y = sapply(c(0, lam_hat), ll_full),
                hand_plus_const = c(hand(0), hand(lam_hat)) - n7/2*(log(2*pi/n7) + 1))
 kable(chk2, digits = 3, caption = "Check: full normal log-likelihood of y equals -(n/2)log RSS_z - (n/2)[log(2pi/n)+1]")
 ```
 
-**Q7(b) derivation.** With $w_i=(y_i^\lambda-1)/\lambda=\dot y^{\lambda-1}z_i$, $\text{RSS}_w=\dot y^{2(\lambda-1)}\text{RSS}_z$. The normal log-likelihood of $w$ at its MLE is $\ell_w=-\tfrac n2\log(2\pi\,\text{RSS}_w/n)-\tfrac n2$, and the Jacobian is $\ell_y=\ell_w+(\lambda-1)\sum\log y_i$. Since $\sum\log y_i=n\log\dot y$, the terms in $\dot y$ cancel:
-
+**Q7(b) derivation.** With $w_i=(y_i^\lambda-1)/\lambda=\dot y^{\lambda-1}z_i$ we have $\text{RSS}_w=\dot y^{2(\lambda-1)}\text{RSS}_z$. The Normal log-likelihood of $w$ at its MLE is $\ell_w=-\tfrac n2\log(2\pi\,\text{RSS}_w/n)-\tfrac n2$, and $\ell_y=\ell_w+(\lambda-1)\sum\log y_i$. Since $\sum\log y_i=n\log\dot y$, the terms in $\dot y$ cancel:
 $$\ell_y(\lambda)=-\tfrac n2\log \text{RSS}_z(\lambda)-\tfrac n2\left[\log(2\pi/n)+1\right].$$
+So $-\tfrac n2\log\text{RSS}_z$ differs from the full log-likelihood of $y$ by a constant free of λ. `MASS::boxcox` also rescales $y$ by $\dot y$, which adds the λ-free constant $n\log\dot y$ (`r fx(n7*log(gm), 3)` here; Table Q7.1). Numerically λ̂ = `r fx(lam_hat, 3)`, 95% CI [`r fx(lam_ci[1], 3)`, `r fx(lam_ci[2], 3)`].
 
-So the profile $-\tfrac n2\log\text{RSS}_z$ differs from the full log-likelihood of $y$ only by the constant $-\tfrac n2[\log(2\pi/n)+1]$, which is free of λ. `MASS::boxcox` internally rescales y by $\dot y$, which adds a further λ-free constant $n\log\dot y$ (= `r fx(n7*log(gm),3)` here), so it matches $-\tfrac n2\log\text{RSS}_z$ up to constants (Table Q7.1). Numerically: λ̂ = `r fx(lam_hat,3)`, 95% CI [`r fx(lam_ci[1],3)`, `r fx(lam_ci[2],3)`].
-
-```{r q7c-transformed}
+```{r q7c-fit}
 # 0.1 added: it lies inside a narrow CI around lambda-hat when 0, 0.25, 0.5 do not
 cand <- c(0, 0.1, 0.25, 0.5); inside <- cand[cand >= lam_ci[1] & cand <= lam_ci[2]]
 lam_use <- if (length(inside)) inside[which.min(abs(inside - lam_hat))] else lam_hat
@@ -1019,10 +1029,11 @@ m7t <- lm(update(f7, w ~ .), d7)
 kable(tidy(m7t, conf.int = TRUE), digits = 4, caption = paste("Table Q7.2: Transformed model, lambda =", lam_use))
 ```
 
-**Q7(c) Decision.** (i) λ = `r lam_use`. (ii) `r ifelse(length(inside) > 0, paste0("It lies inside the 95% CI [", fx(lam_ci[1],3), ", ", fx(lam_ci[2],3), "] and is a round, easy-to-explain value close to λ̂ = ", fx(lam_hat,3), "."), paste0("No round value (0, 0.1, 0.25, 0.5) lies inside the 95% CI, so I use λ̂ = ", fx(lam_hat,3), " itself."))` (iii) Rejected: using the unrounded λ̂, which costs one more parameter and a harder-to-explain scale. Coefficients act on the transformed delay. For λ close to 0 (log-like), a coefficient b is approximately a multiplicative effect exp(b) on the **conditional** delay; for example +5 mph wind corresponds to about `r fx(100*(exp(5*coef(m7t)["wind_ok"]) - 1),1)`% (exact only for λ = 0).
+**Q7(c) Decision.** (i) λ = `r lam_use`. (ii) It is a round value `r if (lam_use >= lam_ci[1] & lam_use <= lam_ci[2]) "inside" else "outside"` the 95% CI and close to λ̂ = `r fx(lam_hat, 3)`. (iii) Rejected: the unrounded λ̂, which costs a parameter and is harder to explain. Coefficients act on the transformed delay: a positive sign lengthens late flights' delay and a negative sign shortens it. Because λ is near 0, exp(b) is a rough multiplicative effect on the *conditional* delay: +5 mph wind about `r fx(100*(exp(5*coef(m7t)["wind_ok"]) - 1), 1)`%, +1 mile visibility `r fx(100*(exp(coef(m7t)["visib"]) - 1), 1)`%, +10 °F `r fx(100*(exp(10*coef(m7t)["temp"]) - 1), 1)`%, JFK against EWR `r fx(100*(exp(coef(m7t)["originJFK"]) - 1), 1)`%, LGA against EWR `r fx(100*(exp(coef(m7t)["originLGA"]) - 1), 1)`%.
 
-```{r q7d-aic}
-fit_bc <- function(l){ w <- bc_tr(y7, l); lm(update(f7, w ~ .), mutate(d7, w = w)) }
+```{r q7d-ic}
+# a new column name: "w = w" would silently reuse the lambda = 0.1 column already in d7
+fit_bc <- function(l) lm(update(f7, w_bc ~ .), mutate(d7, w_bc = bc_tr(delay_pos, l)))
 k7 <- length(coef(m7)) + 1
 mk <- function(lab, llw, l, k) tibble(model = lab, k = k, loglik_naive = llw, loglik_y = llw + (l - 1)*sum(log(y7)),
   AIC_naive = -2*llw + 2*k, AIC_corr = -2*loglik_y + 2*k, BIC_naive = -2*llw + k*log(n7), BIC_corr = -2*loglik_y + k*log(n7))
@@ -1033,16 +1044,30 @@ ic <- bind_rows(
   mk("(3) transformed, lambda-hat estimated", as.numeric(logLik(fit_bc(lam_hat))), lam_hat, k7 + 1),
   mk("(4) Gamma GLM log link", as.numeric(logLik(m7g)), 1, attr(logLik(m7g), "df")))
 kable(ic, digits = 1, caption = "Table Q7.3: AIC/BIC with and without the Jacobian")
-best_naive <- ic$model[which.min(ic$AIC_naive)]; best_corr <- ic$model[which.min(ic$AIC_corr)]
 ```
 
-**Q7(d).** **Jacobian.** If $w=g(y)=(y^\lambda-1)/\lambda$, then $dw/dy=y^{\lambda-1}$, so $f_y(y)=f_w(w)\,y^{\lambda-1}$ and $\ell_y=\ell_w+(\lambda-1)\sum\log y_i$. Estimating λ adds one parameter, so k increases by 1 (to `r k7+1`), because λ is chosen by maximising the likelihood. The naive AIC picks "`r best_naive`" while the corrected AIC picks "`r best_corr`". `r ifelse(best_naive != best_corr, "So the naive comparison would have been decided wrongly.", "Both agree here, but the naive values are not comparable across scales.")`
+```{r q7d-flips}
+best_naive <- ic$model[which.min(ic$AIC_naive)]; best_corr <- ic$model[which.min(ic$AIC_corr)]
+pairs <- combn(nrow(ic), 2)
+flip <- apply(pairs, 2, \(j) sign(diff(ic$AIC_naive[j])) != sign(diff(ic$AIC_corr[j])))
+flips <- if (any(flip)) paste(apply(pairs[, flip, drop = FALSE], 2, \(j) paste(ic$model[j], collapse = " vs ")), collapse = "; ") else "none"
+stopifnot(abs(ic$loglik_y[3] - ll_full(lam_hat)) < 1e-6)
+```
 
-```{r q7e-predict, fig.width=10, fig.height=7, fig.cap="Figure Q7.3: Diagnostics of the transformed model and Q-Q comparison of the two scales"}
+**Q7(d).** *Jacobian:* if $w=(y^\lambda-1)/\lambda$ then $dw/dy=y^{\lambda-1}$, so $f_y(y)=f_w(w)\,y^{\lambda-1}$ and $\ell_y=\ell_w+(\lambda-1)\sum\log y_i$. Estimating λ adds one parameter (k = `r ic$k[3]`) because it is chosen by maximising the likelihood.
+
+The naive AIC picks "`r best_naive`" and the corrected AIC picks "`r best_corr`". Pairwise comparisons decided wrongly without the Jacobian: `r flips`. Without it, the transformed models appear better than the original-scale model by `r fx(ic$AIC_naive[1] - ic$AIC_naive[2], 0)` AIC units, but the comparable gap is `r fx(ic$AIC_corr[1] - ic$AIC_corr[2], 0)`; the naive figure compares likelihoods of different variables. Against the Gamma GLM the naive gap is `r fx(ic$AIC_naive[4] - ic$AIC_naive[2], 0)` and the corrected gap `r fx(ic$AIC_corr[4] - ic$AIC_corr[2], 0)`.
+
+```{r q7e-diag, fig.cap="Figure Q7.3: Diagnostics of the transformed model and Q-Q comparison of the two scales", fig.height=8, fig.width=9}
 p_diag <- diag_panel(m7t, "Transformed-scale model", paste0("Data: fl_train late arrivals, n = ", n7))
 p_cmp <- (gg_qq(resid(m7), "Original scale") | gg_qq(resid(m7t), "Transformed scale")) +
   plot_annotation(title = "Q-Q comparison: the transformation removes most of the heavy-tail departure")
 p_diag / p_cmp
+```
+
+*Reading:* after transformation the errors are close to Normal, so uncertainty about how long a late flight will be delayed is described far more realistically.
+
+```{r q7e-pred}
 bc_inv <- function(w, l) if (abs(l) < 1e-8) exp(w) else pmax(l*w + 1, 1e-8)^(1/l)
 tt7 <- delete.response(terms(m7t)); X7 <- model.matrix(tt7, model.frame(tt7, prof_fl, xlev = m7t$xlevels))
 w_hat <- drop(X7 %*% coef(m7t)); se_w <- sqrt(rowSums((X7 %*% vcov(m7t)) * X7)); s7 <- sigma(m7t); t7 <- qt(.975, df.residual(m7t))
@@ -1053,7 +1078,7 @@ pred7 <- tibble(profile = prof_fl$profile, median = bc_inv(w_hat, lam_use),
 kable(pred7, digits = 1, caption = "Table Q7.4: Delay (minutes) given the flight is late")
 ```
 
-**Q7(a)(e).** In the original-scale model, Breusch-Pagan p = `r signif(bp7$p.value,3)` (heteroscedasticity) and residual skewness = `r fx(sk7,2)` (normality fails). Linearity of the mean is also doubtful because of the curved smoother. After transformation, residual skewness falls to `r fx(skew(resid(m7t)),2)`. The prediction target changes from "mean delay" to either the median (direct back-transform) or the mean (smearing). The back-transformed interval is asymmetric because the inverse transform is nonlinear and stretches the upper side more than the lower. For F2 the median is `r fx(pred7$median[2],1)` min and the mean is `r fx(pred7$mean_smear[2],1)` min, with 95% PI `r fx(pred7$lo[2],1)` to `r fx(pred7$hi[2],1)`. All of this is **conditional on arriving late**: it tells an airline how late late flights are, not the expected delay of a randomly chosen flight, which also needs P(late) from Q4.
+**Q7(a)(e).** In the original-scale model, Breusch-Pagan p `r fp(bp7$p.value)` (heteroscedasticity) and residual skewness `r fx(sk7)` (non-Normality) show failures, and the curved smoother puts linearity in doubt. After transformation the skewness is `r fx(skew(resid(m7t)))`. "Prediction" now means either the median (direct back-transform) or the mean (smearing). The inverse transform is nonlinear and stretches the upper side, so intervals are asymmetric. For F1, F2 and F3 the medians are `r paste(fx(pred7$median, 1), collapse = ", ")` min and the means `r paste(fx(pred7$mean_smear, 1), collapse = ", ")` min; for F2 the 95% prediction interval is `r fx(pred7$lo[2], 1)` to `r fx(pred7$hi[2], 1)` min. All of this is **conditional on arriving late**: it says how late late flights are, not the expected delay of a randomly chosen flight, which also needs the probability of being late.
 
 # Q8. Numerical problem: forward and backward selection by hand
 
