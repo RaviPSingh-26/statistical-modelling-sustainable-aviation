@@ -347,24 +347,46 @@ Final clean sample: `r nrow(fl_clean)` flights (`r fx(flow$pct_raw_kept[6])`% of
 
 # Q2. Ordinary least squares: arrival delay
 
-```{r q2a-model, fig.height=4, fig.cap="Figure Q2.1: Component-plus-residual plot for sched_hour"}
+```{r q2a-fit}
 m_lin <- lm(arr_delay ~ sched_hour + dist100 + origin + wind_ok + visib + precip + temp + month_f, data = fl_train)
-car::crPlots(m_lin, terms = ~ sched_hour, main = "CR plot: scheduled hour (n = train)")
+```
+
+```{r q2a-cr, fig.cap="Figure Q2.1: Component-plus-residual plot for sched_hour", fig.height=5, fig.width=9}
+pr_h <- tibble(h = fl_train$sched_hour, r = residuals(m_lin, type = "partial")[, "sched_hour"])
+by_h <- pr_h |> group_by(h) |> summarise(n = n(), m = mean(r), se = sd(r)/sqrt(n), .groups = "drop")
+ggplot(pr_h, aes(h, r)) +
+  geom_smooth(aes(linetype = "linear fit"), method = "lm", formula = y ~ x, colour = "black", se = FALSE) +
+  geom_smooth(method = "loess", formula = y ~ x, span = .75, colour = oi[6], fill = oi[5]) +
+  geom_pointrange(data = by_h, aes(h, m, ymin = m - 1.96*se, ymax = m + 1.96*se), colour = oi[1]) +
+  scale_linetype_manual(values = c("linear fit" = 2), name = NULL) +
+  labs(title = "Partial residuals rise with scheduled hour, close to a straight line",
+       subtitle = "Component-plus-residual (as in car::crPlots): hourly means with 95% CI, loess (orange), linear (dashed)",
+       x = "Scheduled departure hour (0-23)", y = "Component + residual (minutes)",
+       caption = paste0("Data: fl_train, n = ", nrow(pr_h), "; raw points replaced by hourly means to avoid over-plotting"))
+```
+
+*Reading:* later departures carry steadily more arrival delay, with no strong bend that would justify a more complex hour effect.
+
+```{r q2a-forms}
 m_q  <- update(m_lin, . ~ . + I(sched_hour^2))
 m_ns <- update(m_lin, . ~ . - sched_hour + splines::ns(sched_hour, 3))
 form_tab <- tibble(form = c("linear", "quadratic", "natural spline df=3"),
   AIC = c(AIC(m_lin), AIC(m_q), AIC(m_ns)), BIC = c(BIC(m_lin), BIC(m_q), BIC(m_ns)),
   adjR2 = c(summary(m_lin)$adj.r.squared, summary(m_q)$adj.r.squared, summary(m_ns)$adj.r.squared))
 kable(form_tab, digits = 3)
-m_A <- m_q          # change if form_tab and the CR plot say otherwise
+```
+
+```{r q2a-choose}
+m_A <- m_lin        # linear in sched_hour: lowest BIC, CR smoother close to straight
 b <- coef(m_A)
 ```
 
-**Q2(a) Decision.** (i) sched_hour enters as a quadratic. (ii) The CR smoother is curved, and AIC falls from `r fx(form_tab$AIC[1],1)` (linear) to `r fx(form_tab$AIC[2],1)` (quadratic). (iii) Rejected: the natural spline (AIC `r fx(form_tab$AIC[3],1)`), which is less interpretable for little gain.
+**Q2(a) Decision.** (i) `sched_hour` enters linearly. (ii) Its BIC (`r fx(form_tab$BIC[1], 1)`) is below the quadratic (`r fx(form_tab$BIC[2], 1)`) and spline (`r fx(form_tab$BIC[3], 1)`) values, and the component-plus-residual smoother stays close to the line. The quadratic does not improve AIC (`r fx(form_tab$AIC[2], 1)` against `r fx(form_tab$AIC[1], 1)`). (iii) Rejected: the natural spline, whose AIC is lower (`r fx(form_tab$AIC[3], 1)`) but which raises adjusted $R^2$ only from `r fx(form_tab$adjR2[1], 3)` to `r fx(form_tab$adjR2[3], 3)` and is harder to interpret.
 
-$$\widehat{\text{arr\_delay}} = `r fx(b["(Intercept)"])` `r sgn(b["sched_hour"])`\,\text{hour} `r sgn(b["I(sched_hour^2)"],4)`\,\text{hour}^2 `r sgn(b["dist100"])`\,\text{dist100} `r sgn(b["originJFK"])`\,\text{JFK} `r sgn(b["originLGA"])`\,\text{LGA} `r sgn(b["wind_ok"])`\,\text{wind} `r sgn(b["visib"])`\,\text{visib} `r sgn(b["precip"])`\,\text{precip} `r sgn(b["temp"])`\,\text{temp} + \sum_m \hat\gamma_m \mathbb{1}[\text{month}=m]$$
+$$\widehat{\text{arr\_delay}} = `r fx(b["(Intercept)"])` + (`r fx(b["sched_hour"], 3)`)\,\text{hour} + (`r fx(b["dist100"], 3)`)\,\text{dist100} + (`r fx(b["originJFK"], 3)`)\,\text{JFK} + (`r fx(b["originLGA"], 3)`)\,\text{LGA}$$
+$$ + (`r fx(b["wind_ok"], 3)`)\,\text{wind} + (`r fx(b["visib"], 3)`)\,\text{visib} + (`r fx(b["precip"], 3)`)\,\text{precip} + (`r fx(b["temp"], 3)`)\,\text{temp} + \sum_m \hat\gamma_m \mathbb{1}[\text{month}=m]$$
 
-```{r q2b-diagnostics, fig.width=9, fig.height=9, fig.cap="Figure Q2.2: Residual diagnostics for Model A (residuals vs fitted, within-day dependence, scale-location)"}
+```{r q2b-se}
 dg <- tibble(fit = fitted(m_A), res = resid(m_A), sres = rstandard(m_A), date = fl_train$date)
 G <- n_distinct(dg$date)
 bp <- lmtest::bptest(m_A)
@@ -372,7 +394,9 @@ V_ols <- vcov(m_A); V_hc3 <- sandwich::vcovHC(m_A, type = "HC3"); V_cl <- sandwi
 se_tab <- tibble(term = names(coef(m_A)), OLS = sqrt(diag(V_ols)), HC3 = sqrt(diag(V_hc3)),
                  Cluster = sqrt(diag(V_cl)), ratio = Cluster/OLS)
 kable(se_tab, digits = 4, caption = "Table Q2.1: OLS vs HC3 vs cluster-robust (by date) SEs")
+```
 
+```{r q2b-diag, fig.cap="Figure Q2.2: Residual diagnostics for Model A", fig.height=8, fig.width=9}
 pa <- ggplot(dg, aes(fit, res)) + geom_point(alpha = .15) +
   geom_smooth(method = "loess", span = .5, colour = oi[6], fill = oi[5]) + geom_hline(yintercept = 0, linetype = 2) +
   annotate("label", x = Inf, y = Inf, hjust = 1.05, vjust = 1.1, size = 3,
@@ -399,20 +423,48 @@ pb <- ggplot(day_res, aes(n, mres)) + geom_point(alpha = .6, colour = oi[1]) +
   caption = paste0("Data: fl_train, n = ", nrow(fl_train), " flights, ", G, " days"))
 ```
 
-```{r q2b-vif-qq, fig.width=8, fig.height=5, fig.cap="Figure Q2.3: Normal Q-Q plot of studentised residuals with confidence envelope (car::qqPlot)"}
+*Reading:* delay is much more variable on flights predicted to be late, and whole days run early or late together, so a bad-weather day affects many flights at once.
+
+```{r q2b-vif}
 gv <- as.data.frame(car::vif(m_A)); kable(gv, digits = 2, caption = "Table Q2.2: GVIF, with GVIF^(1/(2Df)) for comparability across factors")
-car::qqPlot(m_A, envelope = list(style = "lines"), id = list(n = 3), main = "Q-Q plot of studentised residuals (train)", ylab = "Studentised residuals")
+```
+
+```{r q2b-qq, fig.cap="Figure Q2.3: Normal Q-Q plot with simultaneous 95% envelope", fig.height=5, fig.width=9}
+# 95% SIMULTANEOUS envelope by simulation from the fitted design matrix
+set.seed(pid)
+qrA <- qr(model.matrix(m_A)); h_A <- hatvalues(m_A); n_A <- nrow(model.matrix(m_A)); p_A <- qrA$rank
+sim_q <- replicate(999, { e <- qr.resid(qrA, rnorm(n_A))
+  sort(e / sqrt(sum(e^2)/(n_A - p_A) * (1 - h_A))) })
+env_m <- rowMeans(sim_q)
+env_s <- sqrt(rowSums((sim_q - env_m)^2) / (ncol(sim_q) - 1))
+env_c <- quantile(apply(abs(sim_q - env_m) / env_s, 2, max), .95)   # one constant for ALL points
+qq <- tibble(z = qnorm(ppoints(n_A)), r = sort(unname(rstandard(m_A))),
+             lo = env_m - env_c*env_s, hi = env_m + env_c*env_s)
+share_env <- mean(qq$r < qq$lo | qq$r > qq$hi)
+ggplot(qq, aes(z, r)) + geom_ribbon(aes(ymin = lo, ymax = hi), alpha = .4, fill = oi[5]) +
+  geom_abline(linetype = 2) + geom_point(size = .7, colour = oi[1]) +
+  annotate("label", x = -Inf, y = Inf, hjust = -0.05, vjust = 1.1, size = 3,
+           label = sprintf("%.0f%% of points outside the envelope", 100*share_env)) +
+  labs(title = "Residuals have a far heavier right tail than a Normal",
+       subtitle = "Band = 95% simultaneous simulation envelope (999 draws)",
+       x = "Theoretical Normal quantile", y = "Standardised residual",
+       caption = paste0("Model A, fl_train, n = ", n_A))
+```
+
+*Reading:* very long delays occur far more often than a Normal model expects, so symmetric buffers would understate the worst cases.
+
+```{r q2b-sw}
 set.seed(pid); sw <- shapiro.test(sample(dg$res, 5000))
 ```
 
 **Q2(b) Assumptions.**
 
-- **Linearity** (E[y|X] linear in parameters). Checked by CR plot and residual-vs-fitted with a loess smoother. Verdict: broadly satisfied after the quadratic in hour.
-- **Independence** (errors uncorrelated). Flights on the same day share weather and network delays. The ICC is `r fx(icc,3)`, the design effect is `r fx(deff,1)` (effective n is about `r round(nrow(fl_train)/deff)`), and `r fx(100*share_out,0)`% of day-means fall outside the independence funnel. Verdict: violated, so I use cluster-robust SEs. The cluster SEs are on average `r fx(mean(se_tab$ratio),2)` times the OLS SEs.
-- **Exogeneity** E[ε|X] = 0. Only variables known at scheduling are included and no post-departure variable is used. Verdict: plausible for prediction, but omitted airline and network effects remain.
-- **Homoscedasticity.** Breusch-Pagan p = `r signif(bp$p.value,3)`. Verdict: violated, so HC3 and cluster SEs are needed.
-- **No perfect multicollinearity.** The largest GVIF^(1/(2Df)) is `r fx(max(gv[,3]),2)`. The linear and quadratic hour terms are structurally collinear. Verdict: no perfect collinearity.
-- **Normality.** The Q-Q plot shows a heavy right tail. The envelope is pointwise, not simultaneous. Shapiro-Wilk accepts at most 5000 values and, at this n, rejects trivial departures (p = `r signif(sw$p.value,3)`), so it is uninformative. Normality is not needed for unbiasedness of OLS, but exact t/F inference and normal-theory prediction intervals do rely on it.
+- **Linearity** (E[y|X] is linear in the parameters): component-plus-residual plot and residuals-vs-fitted loess. Verdict: broadly adequate, with some bending at the extreme fitted values.
+- **Independence** (errors are uncorrelated): intra-day correlation `r fx(icc, 3)`, design effect `r fx(deff, 1)` (effective n about `r round(nrow(fl_train)/deff)`), and `r percent(share_out, 1)` of day means fall outside the independence funnel. Verdict: violated; I use cluster-robust standard errors, on average `r fx(mean(se_tab$ratio))` times the OLS ones.
+- **Exogeneity** (E[ε|X] = 0): this cannot be tested from the residuals, which are uncorrelated with X by construction. Only scheduling-time variables are used. Verdict: acceptable for prediction, but omitted airline and network effects rule out causal claims.
+- **Homoscedasticity** (constant error variance): Breusch-Pagan p `r fp(bp$p.value)`. Verdict: violated; HC3 and cluster-robust errors are reported.
+- **No perfect multicollinearity**: the largest GVIF^(1/(2Df)) is `r fx(max(gv[[ncol(gv)]]))`. Verdict: satisfied.
+- **Normality**: `r percent(share_env, 1)` of points lie outside the simultaneous envelope. Verdict: violated. Shapiro-Wilk (p `r fp(sw$p.value)`, limited to 5000 values) is uninformative at this sample size because it flags trivial departures. Normality is not needed for unbiasedness, but it matters for exact t/F inference and Normal-theory prediction intervals.
 
 ```{r q2c-badcontrol}
 m_B <- update(m_A, . ~ . + dep_delay)
@@ -421,24 +473,48 @@ cmp <- tibble(term = c("sched_hour","wind_ok","visib"),
 kable(cmp, digits = 3, caption = "Table Q2.3b: Model A vs Model B coefficients"); r2 <- c(A = summary(m_A)$r.squared, B = summary(m_B)$r.squared)
 ```
 
-**Q2(c) Bad control.** Adding dep_delay moves the sched_hour coefficient from `r fx(cmp$ModelA[1],3)` to `r fx(cmp$ModelB[1],3)`, wind_ok from `r fx(cmp$ModelA[2],3)` to `r fx(cmp$ModelB[2],3)`, and visib from `r fx(cmp$ModelA[3],3)` to `r fx(cmp$ModelB[3],3)`. R² goes from `r fx(r2["A"],3)` to `r fx(r2["B"],3)`. dep_delay occurs after scheduling and is itself caused by hour and weather, so it is a mediator (bad control). Conditioning on it absorbs those effects, and Model B answers a different question: "given how late it left, how late does it arrive?". The large R² comes from the mechanical link between departure and arrival delay. It cannot be used when forecasting ahead of departure, because dep_delay is not yet known.
+**Q2(c) Bad control.** Adding `dep_delay` moves the `sched_hour` coefficient from `r fx(cmp$ModelA[1], 3)` to `r fx(cmp$ModelB[1], 3)`, `wind_ok` from `r fx(cmp$ModelA[2], 3)` to `r fx(cmp$ModelB[2], 3)` and `visib` from `r fx(cmp$ModelA[3], 3)` to `r fx(cmp$ModelB[3], 3)`; R² goes from `r fx(r2["A"], 3)` to `r fx(r2["B"], 3)`. `dep_delay` happens after scheduling and is itself caused by hour and weather, so it is a mediator. Conditioning on it absorbs those effects, and because the unobserved causes of departure delay also affect arrival, E[ε|X] = 0 is no longer credible for scheduling-time effects. Model B answers "given how late it left, how late will it arrive?". Its large R² cannot help forecast ahead, because `dep_delay` is not yet known.
 
-```{r q2d-interpret}
+```{r q2d-coef}
 cf <- coef(m_A); se_cl <- sqrt(diag(V_cl)); tq <- qt(.975, G - 1)
 unit <- c(dist100 = 1, wind_ok = 5, visib = 1, precip = 0.1, temp = 10)
 scl <- ifelse(names(cf) %in% names(unit), unit[names(cf)], 1)
 tab_d <- tibble(term = names(cf), unit_scale = scl, est = cf*scl, robust_se = se_cl*scl,
                 lo = est - tq*robust_se, hi = est + tq*robust_se)
 kable(tab_d, digits = 3, caption = "Table Q2.4: Coefficients per chosen unit, cluster-robust 95% CI")
-lc <- function(L){ l <- setNames(rep(0, length(cf)), names(cf)); l[names(L)] <- L
-  est <- sum(l*cf); se <- sqrt(drop(t(l) %*% V_cl %*% l)); c(est = est, se = se, lo = est - tq*se, hi = est + tq*se) }
-hour_me <- map_dfr(c(7, 12, 19), \(h) as_tibble_row(c(hour = h, lc(c(sched_hour = 1, `I(sched_hour^2)` = 2*h)))))
-kable(hour_me, digits = 3, caption = "Table Q2.5: Marginal effect of one extra scheduled hour at hours 7, 12, 19")
 ```
 
-**Q2(d) Interpretation.** Units chosen: per 100 miles, per 5 mph wind, per +1 mile visibility, per 0.1 inch rain, per 10°F. Per 100 extra miles, expected arrival delay changes by `r fx(tab_d$est[tab_d$term=="dist100"])` min (95% CI `r fx(tab_d$lo[tab_d$term=="dist100"])` to `r fx(tab_d$hi[tab_d$term=="dist100"])`). Per +5 mph wind it changes by `r fx(tab_d$est[tab_d$term=="wind_ok"])` min. Per +1 mile of visibility it changes by `r fx(tab_d$est[tab_d$term=="visib"])` min. The sched_hour effect depends on the hour (table above). The intercept refers to a zero-distance flight at hour 0, which is outside the data, so I do not interpret it.
+```{r q2d-helpers}
+lc <- function(L){ l <- setNames(rep(0, length(cf)), names(cf)); l[names(L)] <- L
+  est <- sum(l*cf); se <- sqrt(drop(t(l) %*% V_cl %*% l)); c(est = est, se = se, lo = est - tq*se, hi = est + tq*se) }
+ci_txt <- function(term, d = 2){ r <- tab_d[tab_d$term == term, ]
+  sprintf("%.*f min (95%% CI %.*f to %.*f)", d, r$est, d, r$lo, d, r$hi) }
+```
 
-```{r q2e-predict, fig.height=4.5, fig.cap="Figure Q2.5: Predicted mean arrival delay at the three profiles with CI and two prediction intervals"}
+**Q2(d) Interpretation** (each holds the other covariates fixed; cluster-robust 95% CI).
+
+- **Scheduled hour** (+1 hour, one later departure slot): `r ci_txt("sched_hour")`.
+- **Distance** (+100 miles, a typical step between sector lengths): `r ci_txt("dist100")`.
+- **JFK** compared with EWR: `r ci_txt("originJFK")`.
+- **LGA** compared with EWR: `r ci_txt("originLGA")`.
+- **Wind** (+5 mph, a noticeable change): `r ci_txt("wind_ok")`.
+- **Visibility** (+1 mile, the recording unit): `r ci_txt("visib")`.
+- **Precipitation** (+0.1 inch, a wet hour): `r ci_txt("precip")`.
+- **Temperature** (+10 °F): `r ci_txt("temp")`.
+
+Month effects, each compared with month `r my_months[1]`:
+
+```{r q2d-months, results='asis'}
+for (m in levels(fl_train$month_f)[-1]) {
+  r <- tab_d[tab_d$term == paste0("month_f", m), ]
+  cat("- Month ", m, ": ", ci_txt(paste0("month_f", m)),
+      if (r$lo <= 0 & r$hi >= 0) "; the interval includes zero.\n" else "; clearly different from the reference.\n", sep = "")
+}
+```
+
+The intercept describes a zero-distance flight at hour 0, outside the data, so I do not interpret it.
+
+```{r q2e-pred}
 tt <- delete.response(terms(m_A))
 X0 <- model.matrix(tt, model.frame(tt, prof_fl, xlev = m_A$xlevels))
 fit0 <- drop(X0 %*% coef(m_A)); se_m <- sqrt(rowSums((X0 %*% V_cl) * X0))
@@ -448,7 +524,9 @@ pred_A <- tibble(profile = prof_fl$profile, fit = fit0,
   pi_lo = fit0 - tqr*sqrt(sig^2 + se_m^2), pi_hi = fit0 + tqr*sqrt(sig^2 + se_m^2),
   emp_lo = fit0 + eq[1], emp_hi = fit0 + eq[2])
 kable(pred_A, digits = 2)
+```
 
+```{r q2e-forest, fig.cap="Figure Q2.5: Predicted mean arrival delay at the three profiles with CI and two prediction intervals", fig.height=5, fig.width=9}
 vars <- c("sched_hour","dist100","wind_ok","visib","precip","temp","seats","plane_age")
 flag <- sapply(vars, \(v) prof_fl[[v]] < min(fl_train[[v]]) | prof_fl[[v]] > max(fl_train[[v]]))
 rownames(flag) <- prof_fl$profile
@@ -470,24 +548,42 @@ ggplot(long, aes(y = profile, colour = type)) +
        caption = paste0("Model A on fl_train, n = ", nrow(fl_train)))
 ```
 
-**Q2(e) Predictions.** For F1 the predicted mean arrival delay is `r fx(pred_A$fit[1])` min (95% CI `r fx(pred_A$ci_lo[1])` to `r fx(pred_A$ci_hi[1])`); for F2 it is `r fx(pred_A$fit[2])` min (`r fx(pred_A$ci_lo[2])` to `r fx(pred_A$ci_hi[2])`); for F3 it is `r fx(pred_A$fit[3])` min (`r fx(pred_A$ci_lo[3])` to `r fx(pred_A$ci_hi[3])`). Normal-theory prediction intervals are symmetric about the fit, while the residuals are right-skewed (empirical 2.5% and 97.5% residual quantiles are `r fx(eq[1],1)` and `r fx(eq[2],1)`). I therefore trust the empirical interval more, because it reflects the skew, although it still ignores heteroscedasticity. Profiles with any single covariate outside the training range: `r sum(rowSums(flag) > 0)`. Training flights near each profile's joint covariate pattern: `r paste(nb_n, collapse = ", ")`. A very small count (particularly for F2: long-haul, evening, poor weather) means the profile is thinly supported even if each covariate is individually in range.
+*Reading:* the average delay for a flight type is known far more precisely than the delay of any one flight, so schedules need buffers, not point forecasts.
 
-```{r q2f-influence, fig.cap="Figure Q2.6: Cook's distance against leverage, most influential flights labelled"}
+**Q2(e) Predictions.** A negative value means arriving early.
+
+- **F1** (early short-haul, calm): mean `r fx(pred_A$fit[1])` min (95% CI `r fx(pred_A$ci_lo[1])` to `r fx(pred_A$ci_hi[1])`); a single flight plausibly ranges from `r fx(pred_A$emp_lo[1])` to `r fx(pred_A$emp_hi[1])` min.
+- **F2** (evening long-haul, poor weather): mean `r fx(pred_A$fit[2])` min (`r fx(pred_A$ci_lo[2])` to `r fx(pred_A$ci_hi[2])`); single flight `r fx(pred_A$emp_lo[2])` to `r fx(pred_A$emp_hi[2])` min.
+- **F3** (midday medium-haul, hot): mean `r fx(pred_A$fit[3])` min (`r fx(pred_A$ci_lo[3])` to `r fx(pred_A$ci_hi[3])`); single flight `r fx(pred_A$emp_lo[3])` to `r fx(pred_A$emp_hi[3])` min.
+
+**Decision.** (i) I trust the empirical interval more. (ii) Residual quantiles are `r fx(eq[1], 1)` and `r fx(eq[2], 1)` min, clearly asymmetric. (iii) Rejected: the symmetric Normal interval. The empirical one still ignores heteroscedasticity.
+
+Profiles with a single covariate outside the training range: `r sum(rowSums(flag) > 0)`. Training flights near each joint pattern: `r paste(nb_n, collapse = ", ")` for F1 to F3, so a profile with very few neighbours is an extrapolation in combination even when each value is in range.
+
+```{r q2f-cooks, fig.cap="Figure Q2.6: Cook's distance against leverage, most influential flights labelled", fig.height=5, fig.width=9}
 cd <- cooks.distance(m_A); hh <- hatvalues(m_A)
 inf <- tibble(id = seq_along(cd), cd, hh, dest = fl_train$dest, carrier = fl_train$carrier, arr_delay = fl_train$arr_delay)
 lab <- slice_max(inf, cd, n = 8)
+lab <- lab |> arrange(cd) |>
+  mutate(lx = 0.55 * max(inf$hh), ly = 10^seq(-9.5, -4, length.out = n()))
 ggplot(inf, aes(hh, cd)) + geom_point(alpha = .3, colour = oi[1]) +
   geom_hline(yintercept = 4/length(cd), linetype = 2) +
-  geom_text(data = lab, aes(label = paste0(carrier, "-", dest, " (", arr_delay, ")")), size = 3, vjust = -0.4) +
+  geom_segment(data = lab, aes(x = hh, y = cd, xend = lx, yend = ly), colour = "grey60", linewidth = .3) +
+  geom_label(data = lab, aes(x = lx, y = ly, label = paste0(carrier, "-", dest, " (", arr_delay, " min)")), size = 3, hjust = 0) +
   scale_y_log10() +
-  labs(title = "A few extreme delays carry most of the influence",
-       subtitle = "Dashed line = 4/n rule; label = carrier-destination (arrival delay, min)",
+  labs(title = "The most influential flights are extreme delays or high-leverage routes",
+       subtitle = "Dashed line = 4/n rule; boxes name the 8 largest (carrier-destination, arrival delay)",
        x = "Leverage (hat value)", y = "Cook's distance (log10)", caption = paste0("Model A, fl_train, n = ", length(cd)))
+```
+
+*Reading:* a few unusual flights pull on the fit far more than the rest, mostly through very long delays or rarely flown routes.
+
+```{r q2f-refit}
 keep <- cd < quantile(cd, .999); m_A2 <- update(m_A, data = fl_train[keep, ])
 n_chg <- sum(abs(coef(m_A2) - coef(m_A)) / se_cl > 1); n_removed <- sum(!keep)
 ```
 
-**Q2(f) Influence.** Removing the top 0.1% most influential flights (`r n_removed` flights) changes `r n_chg` of `r length(coef(m_A))` coefficients by more than one robust SE. **Decision:** (i) keep the flights. (ii) They are real delays, not data errors, and `r n_chg` of `r length(coef(m_A))` coefficients move by more than one robust SE, so the conclusions barely change. (iii) Rejected: dropping them, which would understate the tail risk that matters for operations.
+**Q2(f) Influence.** Removing the top 0.1% most influential flights (`r n_removed` flights) changes `r n_chg` of `r length(coef(m_A))` coefficients by more than one robust SE. **Decision:** (i) keep them; (ii) they are recorded operations with no sign of data error, and `r n_chg` coefficients move materially; (iii) rejected: dropping them, which would understate the tail risk that matters to operations.
 
 # Q3. Positive continuous response: airborne time
 
