@@ -1082,8 +1082,9 @@ kable(pred7, digits = 1, caption = "Table Q7.4: Delay (minutes) given the flight
 
 # Q8. Numerical problem: forward and backward selection by hand
 
-```{r q8-table}
-# Pilot table. REPLACE with your own table if the template generates one (this is the table printed in the PDF for ID 12345)
+```{r q8-data}
+sample_table <- TRUE
+# Pilot table.
 pilot <- read.csv(text = "model,vars,loglik
 M01,,-783.34
 M02,Distance,-782.94
@@ -1125,7 +1126,15 @@ all_v <- c("Precip","Visib","SchedHour","Wind","Distance")
 val <- function(S, crit) pilot[[crit]][match(paste(sort(S), collapse = "+"), pilot$key)]
 ```
 
-```{r q8-search, results='asis'}
+```{r q8-warning, results='asis'}
+if (sample_table) cat('<p style="color:#D55E00;font-weight:bold"></p>')
+```
+
+```{r q8-table}
+kable(pilot |> select(model, vars, k, loglik, AIC, BIC), digits = 2, caption = "Pilot study table used below, n = 240")
+```
+
+```{r q8ab-forward, results='asis'}
 search <- function(crit, dir){
   S <- if (dir == "fwd") character(0) else all_v; cur <- val(S, crit); steps <- list()
   repeat{
@@ -1143,22 +1152,35 @@ show <- function(res, label, dir){
   cat(sprintf("\n\n**Stop.** Final: {%s}, criterion = %.2f\n", paste(res$final, collapse = ", "), res$value)) }
 res <- list(fa = search("AIC","fwd"), fb = search("BIC","fwd"), ba = search("AIC","bwd"), bb = search("BIC","bwd"))
 show(res$fa, "Forward, AIC", "fwd"); show(res$fb, "Forward, BIC", "fwd")
+```
+
+```{r q8b-backward, results='asis'}
 show(res$ba, "Backward, AIC", "bwd"); show(res$bb, "Backward, BIC", "bwd")
 ```
 
-```{r q8-thresholds}
+```{r q8c-lr}
 full_ll <- val(all_v, "loglik")
 lr_j <- tibble(variable = all_v, LR = sapply(all_v, \(v) 2*(full_ll - val(setdiff(all_v, v), "loglik")))) |>
   mutate(approx_abs_t = sqrt(LR), status = case_when(LR > log(n8) ~ "above both thresholds", LR > 2 ~ "between AIC and BIC thresholds", TRUE ~ "below both"))
 kable(lr_j, digits = 2, caption = "Table Q8.1: LR statistic for dropping each variable from the full model")
+```
+
+```{r q8d-weights}
 pilot <- pilot |> mutate(dAIC = AIC - min(AIC), wAIC = exp(-dAIC/2)/sum(exp(-dAIC/2)), dBIC = BIC - min(BIC))
 top5_models <- pilot |> slice_min(AIC, n = 5) |> select(model, vars, k, loglik, AIC, dAIC, wAIC, BIC)
 kable(top5_models, digits = 3, caption = "Table Q8.2: Five best models by AIC (weights computed over all 32 models)")
+```
+
+```{r q8d-global}
 glob_aic <- pilot$vars[which.min(pilot$AIC)]; glob_bic <- pilot$vars[which.min(pilot$BIC)]
 btw <- lr_j$variable[lr_j$status == "between AIC and BIC thresholds"]
 ```
 
-**Q8(c)(d).** Penalty per extra parameter: AIC = 2; BIC = log(`r n8`) = `r fx(log(n8),2)`. A variable with one extra parameter must reduce −2ℓ by more than the penalty to be admitted, so the LR χ²₁ threshold is `r fx(2,2)` for AIC (|t| ≈ `r fx(sqrt(2),2)`) and `r fx(log(n8),2)` for BIC (|t| ≈ `r fx(sqrt(log(n8)),2)`). The variable that falls between the thresholds is `r paste(btw, collapse = ", ")`, so AIC admits it and BIC rejects it. Forward and backward paths end at: AIC `r paste(res$fa$final, collapse="+")` vs `r paste(res$ba$final, collapse="+")`; BIC `r paste(res$fb$final, collapse="+")` vs `r paste(res$bb$final, collapse="+")`. The global optimum is `r glob_aic` (AIC) and `r glob_bic` (BIC). **Decision:** (i) A forecasting team should use the AIC model, because AIC targets predictive loss and the extra variable adds a little signal at small cost. (ii) A policy team reporting which factors matter should use the BIC model, which is more parsimonious and only keeps variables with strong evidence. Rejected alternative: a single model for both purposes, because the aims (prediction vs inference) differ.
+**Q8(c).** The penalty per extra parameter is 2 for AIC and log(`r n8`) = `r fx(log(n8))` for BIC. A variable is admitted if its likelihood-ratio χ²₁ exceeds the penalty: about |t| > `r fx(sqrt(2))` for AIC and |t| > `r fx(sqrt(log(n8)))` for BIC. Falling between the two thresholds (LR for dropping from the full model): `r if (length(btw)) paste0(btw, " (", fx(lr_j$LR[match(btw, lr_j$variable)]), ")", collapse = ", ") else "none"`.
+
+**Q8(d).** Forward and backward paths `r if (setequal(res$fa$final, res$ba$final)) "agree" else "disagree"` under AIC (forward: `r paste(res$fa$final, collapse = " + ")`; backward: `r paste(res$ba$final, collapse = " + ")`) and `r if (setequal(res$fb$final, res$bb$final)) "agree" else "disagree"` under BIC (forward: `r paste(res$fb$final, collapse = " + ")`; backward: `r paste(res$bb$final, collapse = " + ")`). The global optima over all 32 models are `r glob_aic` (AIC) and `r glob_bic` (BIC).
+
+**Decision.** (i) Forecasting team: the AIC optimum (`r glob_aic`), because AIC targets predictive accuracy; its Akaike weight is only `r fx(max(pilot$wAIC), 3)`, so close rivals exist. (ii) Policy team: the BIC optimum (`r glob_bic`), which is simpler and keeps only strongly supported factors, at a ΔAIC of `r fx(pilot$dAIC[which.min(pilot$BIC)])`. Rejected: one model for both purposes, because prediction and explanation have different aims.
 
 # Q9. Empirical model selection and final model evaluation
 
