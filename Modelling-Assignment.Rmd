@@ -587,7 +587,7 @@ n_chg <- sum(abs(coef(m_A2) - coef(m_A)) / se_cl > 1); n_removed <- sum(!keep)
 
 # Q3. Positive continuous response: airborne time
 
-```{r q3a-spec, fig.width=10, fig.cap="Figure Q3.1: SD of air_time against mean air_time in distance bins, and scale-location of the OLS fit"}
+```{r q3a-fits}
 rhs3 <- "origin + sched_hour + wind_ok + visib + month_f"
 m3_lin   <- lm(as.formula(paste("air_time ~ dist100 +", rhs3)), fl_train)
 m3_loglog <- lm(as.formula(paste("log(air_time) ~ log(dist100) +", rhs3)), fl_train)
@@ -597,6 +597,9 @@ m3_gam_id  <- tryCatch(glm(as.formula(paste("air_time ~ dist100 +", rhs3)), Gamm
 bins <- fl_train |> mutate(bin = ntile(dist100, 20)) |> group_by(bin) |>
   summarise(m = mean(air_time), s = sd(air_time), .groups = "drop")
 slope <- coef(lm(log(s) ~ log(m), bins))[2]; slope_ci <- confint(lm(log(s) ~ log(m), bins))[2, ]
+```
+
+```{r q3a-scale, fig.cap="Figure Q3.1: SD against mean air_time in distance bins, and scale-location", fig.height=5, fig.width=9}
 pa <- ggplot(bins, aes(m, s)) + geom_point(colour = oi[1], size = 2) +
   geom_smooth(method = "lm", formula = y ~ x, colour = oi[6], fill = oi[5]) +
   scale_x_log10() + scale_y_log10() +
@@ -609,6 +612,11 @@ pb <- ggplot(tibble(f = fitted(m3_lin), r = sqrt(abs(rstandard(m3_lin)))), aes(f
 (pa | pb) + plot_annotation(title = "Spread grows with the mean: original-scale OLS is not appropriate",
   subtitle = "A slope near 1 means constant coefficient of variation (Gamma / log-normal)",
   caption = paste0("Data: fl_train, n = ", nrow(fl_train)))
+```
+
+*Reading:* longer sectors have more variable airborne time in minutes, so a single error size for short and long flights is unrealistic.
+
+```{r q3a-aic}
 sly <- sum(log(fl_train$air_time))
 spec_tab <- tibble(model = c("(i) LM air_time", "(ii) LM log(air_time) on log(dist100)", "(iii) Gamma log", "(iv) Gamma identity"),
   AIC_naive = c(AIC(m3_lin), AIC(m3_loglog), AIC(m3_gam_log), if (is.null(m3_gam_id)) NA else AIC(m3_gam_id)),
@@ -616,7 +624,7 @@ spec_tab <- tibble(model = c("(i) LM air_time", "(ii) LM log(air_time) on log(di
 kable(spec_tab, digits = 1, caption = "Table Q3.1: AIC; (ii) is made comparable by adding 2*sum(log y)")
 ```
 
-```{r q3b-estimate}
+```{r q3b-est}
 m3 <- m3_loglog; V3 <- sandwich::vcovCL(m3, cluster = fl_train$date); G3 <- n_distinct(fl_train$date)
 el <- coef(m3)["log(dist100)"]; el_se <- sqrt(V3["log(dist100)","log(dist100)"])
 el_ci <- el + c(-1, 1)*qt(.975, G3 - 1)*el_se; t_h0 <- (el - 1)/el_se; p_h0 <- 2*pt(-abs(t_h0), G3 - 1)
@@ -625,17 +633,20 @@ mult <- tibble(effect = c("JFK vs EWR","LGA vs EWR","+1 scheduled hour","+5 mph 
 kable(mult, digits = 2, caption = "Table Q3.2: Multiplicative effects on air time (%)")
 ```
 
-**Q3(a)(b) Decision (specification).** (i) The log-log model (and Gamma log). (ii) The SD-mean log-log slope is `r fx(slope)` (CI `r fx(slope_ci[1])` to `r fx(slope_ci[2])`), which indicates a roughly constant coefficient of variation, so original-scale OLS is invalid because of heteroscedasticity. (iii) Gamma identity is rejected as a mean-link choice if its AIC (`r fx(spec_tab$AIC_original_scale[4],0)`) is worse than that of the log-link models.
+**Q3(a) Decision.** (i) I use the log-log linear model. (ii) The log(SD) against log(mean) slope is `r fx(slope)` (CI `r fx(slope_ci[1])` to `r fx(slope_ci[2])`): spread grows clearly with the mean, somewhat less than proportionally, so constant-variance OLS on minutes is not valid. The log model, Gamma log and Gamma identity remain valid candidates. (iii) Rejected: Gamma with identity link, even though its AIC (`r fx(spec_tab$AIC_original_scale[4], 1)`) is the lowest (log-log `r fx(spec_tab$AIC_original_scale[2], 1)`, Gamma log `r fx(spec_tab$AIC_original_scale[3], 1)`). It fits the linear time-distance relation better, but it does not give the elasticity and multiplicative effects that this question asks for. The cost of that choice is some predictive fit.
 
-**Elasticity.** A 1% increase in distance raises air time by `r fx(el,3)`% (cluster-robust 95% CI `r fx(el_ci[1],3)` to `r fx(el_ci[2],3)`). H0: β = 1 gives t = `r fx(t_h0,2)`, p = `r signif(p_h0,3)`. An elasticity below 1 reflects fixed climb and descent time plus faster cruise: longer flights spend a larger share of time at cruise, so minutes per mile fall with distance. For fuel burn this means short flights are proportionally the least efficient. Multiplicative effects: JFK vs EWR `r fx(mult$pct[1])`%, LGA vs EWR `r fx(mult$pct[2])`%, per extra hour `r fx(mult$pct[3])`%, per +5 mph wind `r fx(mult$pct[4])`%.
+**Q3(b) Elasticity and effects.** A 1% longer distance goes with `r fx(el, 3)`% more air time (cluster-robust 95% CI `r fx(el_ci[1], 3)` to `r fx(el_ci[2], 3)`). The test of β = 1 gives t = `r fx(t_h0)`, p `r fp(p_h0)`. An elasticity below 1 reflects the fixed climb and descent time and the longer share of faster cruise on long flights, so short sectors use more airborne minutes (and fuel) per mile. Holding distance fixed: JFK is `r fx(mult$pct[1])`% and LGA `r fx(mult$pct[2])`% different from EWR, each later scheduled hour changes air time by `r fx(mult$pct[3])`%, and +5 mph wind by `r fx(mult$pct[4])`%.
 
-```{r q3c-predict, fig.cap="Figure Q3.2: Observed vs predicted air time in distance bins (test set)"}
+```{r q3c-pred}
 tt3 <- delete.response(terms(m3))
 X3 <- model.matrix(tt3, model.frame(tt3, prof_fl, xlev = m3$xlevels))
 mu3 <- drop(X3 %*% coef(m3)); smear <- mean(exp(resid(m3)))
 pred3 <- tibble(profile = prof_fl$profile, median_exp = exp(mu3), mean_duan = exp(mu3)*smear,
   gamma_log = predict(m3_gam_log, prof_fl, type = "response"), linear = predict(m3_lin, prof_fl))
 kable(pred3, digits = 1, caption = "Table Q3.3: Predicted air time (minutes)")
+```
+
+```{r q3c-calib, fig.cap="Figure Q3.2: Observed vs predicted air time in distance bins (test set)", fig.height=6, fig.width=9}
 bias_F2 <- pred3$mean_duan[2] - pred3$median_exp[2]
 te3 <- fl_test |> mutate(med_pred = exp(predict(m3, fl_test)), mean_pred = med_pred*smear, bin = ntile(dist100, 15)) |>
   group_by(bin) |> summarise(n = n(), obs = mean(air_time), se = sd(air_time)/sqrt(n),
@@ -646,13 +657,20 @@ te3l <- te3 |> pivot_longer(c(med_pred, mean_pred), names_to = "type", values_to
 ggplot(te3l, aes(pred, obs, colour = type)) + geom_abline(linetype = 2) +
   geom_errorbar(aes(ymin = obs - 1.96*se, ymax = obs + 1.96*se), width = 0) + geom_point() +
   scale_colour_viridis_d(end = .85) +
-  labs(title = "Mean-type predictions sit on the 45-degree line; median-type sit slightly below",
+  labs(title = "Predictions follow observed air time but miss at the longest distances",
        subtitle = "Equal-count distance bins; bars = 95% CI of the observed bin mean",
        x = "Predicted air time (minutes)", y = "Observed mean air time (minutes)", colour = NULL,
        caption = paste0("Data: fl_test, n = ", nrow(fl_test), "; Duan smearing factor = ", fx(smear,4)))
 ```
 
-**Q3(c) Retransformation.** For F2 the median-type prediction is `r fx(pred3$median_exp[2],1)` min and the mean-type (smearing factor `r fx(smear,4)`) is `r fx(pred3$mean_duan[2],1)` min. Ignoring retransformation understates the mean by `r fx(bias_F2,2)` min for F2. Check the F2 distance (`r fx(prof_fl$dist100[2]*100,0)` miles) against the training range (max `r fx(max(fl_train$dist100)*100,0)` miles) before trusting it.
+*Reading:* predictions are close enough to show the pattern of block times, but the longest routes take noticeably longer than the log-log curve predicts.
+
+```{r q3c-range}
+d_F2 <- 100*prof_fl$dist100[2]
+n_F2 <- sum(abs(fl_train$distance - d_F2) <= 0.1*d_F2)
+```
+
+**Q3(c) Retransformation.** For F2 the median-type prediction is `r fx(pred3$median_exp[2], 1)` min and the mean-type prediction (smearing factor `r fx(smear, 4)`) is `r fx(pred3$mean_duan[2], 1)` min, so ignoring retransformation understates the mean by `r fx(bias_F2)` min. The F2 distance of `r round(d_F2)` miles lies within the training range (`r min(fl_train$distance)` to `r max(fl_train$distance)` miles), with `r n_F2` training flights within 10% of it.
 
 # Q4. Binary response: late arrival
 
